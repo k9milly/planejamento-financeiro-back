@@ -73,6 +73,8 @@ class Bruta:
     descricao: str
     valor: Decimal  # com sinal
     identificador: str | None = None
+    # Linha que a própria fatura traz como valor negativo: dinheiro que voltou.
+    estorno: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -144,7 +146,14 @@ _FAT_REFERENCIA = re.compile(
 # linha não casa. Com `\s*` no lugar, o vencimento viraria uma compra com o
 # valor que estivesse ao lado — na fatura, o total a pagar.
 _FAT_DATA = re.compile(r"^(\d{2})/(\d{2})\s+(?P<resto>.*)$")
-_FAT_FECHA = re.compile(rf"^(?P<resto>.*?)\s*R\$\s*(?P<valor>{_VALOR})\s*$")
+# O sinal de menos pode vir **antes** do `R$` (`- R$ 120,00`) ou dentro do
+# valor (`R$ -120,00`). O primeiro não é palpite: é como esta mesma fatura
+# escreve dinheiro negativo, no "- R$ 17,40 de ajuste por teto de juros" da
+# primeira página. Ler só o segundo transformaria um estorno impresso do jeito
+# da própria fatura em compra, sem avisar.
+_FAT_FECHA = re.compile(
+    rf"^(?P<resto>.*?)\s*(?P<menos>-\s*)?R\$\s*(?P<valor>{_VALOR})\s*$"
+)
 # Fronteiras de seção. Não é isto que mantém a linha `Total` fora da
 # importação — disso cuida a âncora `dd/mm`, que `Total R$ 292,25` não tem.
 # Isto resolve o caso estreito e feio: uma compra cuja descrição quebrou e
@@ -222,14 +231,21 @@ def _le_mercado_pago_fatura(linhas: list[str]) -> list[Bruta]:
     achadas: list[Bruta] = []
     pendente: tuple[int, int, list[str]] | None = None
 
-    def registrar(dia: int, mes: int, descricao: str, valor: Decimal) -> None:
+    def registrar(
+        dia: int, mes: int, descricao: str, valor: Decimal, menos: bool
+    ) -> None:
         quando = _data_da_fatura(dia, mes, referencia)
         texto = " ".join(descricao.split())
         if quando is None or not texto or valor == 0:
             return
-        # Toda linha da fatura é compra, logo saída. Se a linha trouxer sinal
-        # negativo é estorno, e a conta se inverte sozinha.
-        achadas.append(Bruta(quando, texto, -valor))
+        # Toda linha da fatura é compra, logo saída. A que vier negativa — com
+        # o sinal antes do `R$` ou dentro do valor — é estorno: dinheiro que
+        # voltou para o cartão e abate dos gastos (ADR-21).
+        e_estorno = menos or valor < 0
+        valor = abs(valor)
+        achadas.append(
+            Bruta(quando, texto, valor if e_estorno else -valor, estorno=e_estorno)
+        )
 
     for linha in linhas:
         texto = linha.strip()
@@ -249,7 +265,7 @@ def _le_mercado_pago_fatura(linhas: list[str]) -> list[Bruta]:
                 pendente = (dia, mes, [achado_data["resto"]])
                 continue
             if (valor := para_decimal(fecha["valor"])) is not None:
-                registrar(dia, mes, fecha["resto"], valor)
+                registrar(dia, mes, fecha["resto"], valor, bool(fecha["menos"]))
             continue
 
         if pendente is None:
@@ -262,7 +278,13 @@ def _le_mercado_pago_fatura(linhas: list[str]) -> list[Bruta]:
 
         if (valor := para_decimal(fecha["valor"])) is not None:
             dia, mes, partes = pendente
-            registrar(dia, mes, " ".join([*partes, fecha["resto"]]), valor)
+            registrar(
+                dia,
+                mes,
+                " ".join([*partes, fecha["resto"]]),
+                valor,
+                bool(fecha["menos"]),
+            )
         pendente = None
 
     # **A ordem destas duas linhas é a decisão, não um detalhe.**
@@ -500,6 +522,7 @@ def ler_pdf(conteudo: bytes) -> list[TransacaoExtrato]:
                 saida=bruta.valor < 0,
                 descricao=bruta.descricao,
                 no_credito=no_credito,
+                estorno=bruta.estorno,
             )
             for bruta in brutas
         ),

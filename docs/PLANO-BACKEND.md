@@ -933,8 +933,67 @@ escrever um script de correção com `--simular`, no mesmo padrão de
   três cliques. A idempotência garante isso e há teste, mas vale ver no dado
   real.
 
+## Fase 16 — Estorno e pagamento de fatura reformulado (22/12/2026)
+
+**Leia antes:** ADR-21, ADR-22 e as seções 27 e 28 da spec. A seção 29
+(mensagens que não somem) é só frontend.
+
+### 16a — Estorno (ADR-21) — implementado
+
+- `TipoLancamento.ESTORNO = "estorno"`. Conferir se existe `CHECK` listando
+  os tipos e incluir o novo.
+- `services/calculos.py`: `saldo += valor` na conta do lançamento;
+  `saidas -= valor`; com categoria, `gastos_por_categoria[categoria] -=
+  valor`; `TotaisMes.estornos += valor`. `ResumoMesOut` ganha `estornos`.
+- `validar_conta_compativel`: estorno vale em conta corrente **e** em cartão.
+  `forma_pagamento`, `caixinha_id`, `destino` e `conta_destino_id` num
+  estorno dão `422`.
+- Leitor da fatura do Mercado Pago (`services/pdf.py`): linha com valor
+  negativo vira `ESTORNO` no cartão, e não entrada. Atualizar o trecho
+  "Limitação conhecida: estorno" do ADR-12.
+
+**Testes:** os listados no ADR-21. E mais um, que importa: um mês com uma
+compra de R$ 100 e um estorno de R$ 100 na mesma categoria fecha com saídas
+R$ 0 e categoria R$ 0, e `entradas` não muda.
+
+### 16b — Pagamento de fatura (ADR-22)
+
+- `FaturaOut`: `situacao` calculada (`pendente` / `parcial` / `paga` /
+  `sem_valor`), `pagamentos`, `total_pago_no_mes`. Sai `lancamento_id`, ou
+  fica por uma versão como o último pagamento, para o front antigo não
+  quebrar até ele subir. Combinar com a Kamilly.
+- Pagamento do mês = `TRANSFERENCIA` com destino no cartão **ou** `ENTRADA`
+  no cartão, com data dentro do mês. Estorno não é pagamento.
+- `pagar`: aceita `valor` (padrão: o em aberto; maior que zero e no máximo o
+  em aberto), `origem` (`conta` → transferência; `terceiro` → `ENTRADA` no
+  cartão), `conta_pagamento_id`, `pagador` e `data` (padrão: o vencimento; só
+  dentro do mês). Tira o "devolve o pagamento que já existe".
+- Dois pagamentos ao mesmo tempo não podem passar do valor em aberto: travar
+  a linha do cartão enquanto calcula e grava (`SELECT … FOR UPDATE` no
+  Postgres; no SQLite dos testes, conferir que o teste ainda prova algo).
+- `validar_conta_compativel`: `ENTRADA` passa a valer em cartão.
+- `routers/alertas.py`: alerta de fatura enquanto `valor_em_aberto > 0`, sem
+  olhar `FaturaMensal`.
+- `…/fatura/{mes}/desfazer`: marcar como obsoleta. Remover junto com a
+  `FaturaMensal`, numa migração separada, depois que o front subir.
+- Exportar de novo o `openapi.json` e avisar a Kamilly para levar ao front
+  (o teste de contrato dele vai acusar a mudança, e é para acusar mesmo).
+
+**Testes:** os listados no ADR-22. O principal reproduz o caso relatado:
+pagar no dia 10, comprar no dia 15, e a fatura volta para `parcial` com o
+botão de pagar disponível.
+
+**Dados de produção:** os pagamentos antigos já são transferências do
+corrente para o cartão, e passam a contar sozinhos pela regra nova.
+Conferir em produção, só lendo, que a situação calculada de cada mês já pago
+bate com o que a `FaturaMensal` diz, antes de parar de usá-la. Onde não bater,
+mostrar à Kamilly.
+
 ## Fora desta rodada (registrado, não tarefa)
 
 - **Dia de fechamento do cartão.** Sem ele, uma compra feita depois do
   fechamento cai na fatura do mês errado em relação ao banco. Vale um ADR
   próprio quando for pedido, como o ADR-0003 já previa.
+- **Estorno vinculado à compra original** (abater no mês da compra, não no
+  do estorno). Ver alternativas do ADR-21.
+- **Pagar mais que o em aberto**, gerando crédito de propósito. Ver ADR-22.

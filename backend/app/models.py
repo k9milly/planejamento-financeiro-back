@@ -52,6 +52,15 @@ class TipoLancamento(str, enum.Enum):
     PERDA         carteira indicada por `destino` -= valor
     TRANSFERENCIA saldo da conta -= valor, saldo da conta destino += valor
     TRANSFERENCIA_CAIXINHA  nenhum efeito nas carteiras da conta
+    ESTORNO       saldo += valor, e abate das saídas (não é entrada)
+
+    ESTORNO existe porque dinheiro devolvido não é receita: é gasto que deixou
+    de existir (ADR-21). Lançado como entrada, uma blusa de R$ 100 devolvida
+    apareceria como R$ 100 de gasto e R$ 100 de receita, e os dois totais do
+    mês ficariam maiores do que o que aconteceu. Como estorno, o mês e a
+    categoria fecham em R$ 0, e `entradas` não se mexe. É o primeiro tipo que
+    vale tanto em conta corrente quanto em cartão: numa conta, o dinheiro
+    volta; num cartão, a dívida diminui.
 
     PERDA existe porque investimento cai. Sem ela, uma queda do ETF teria de ser
     lançada como saída, e apareceria como gasto no relatório por categoria —
@@ -76,6 +85,7 @@ class TipoLancamento(str, enum.Enum):
     PERDA = "perda"
     TRANSFERENCIA = "transferencia"
     TRANSFERENCIA_CAIXINHA = "transferencia_caixinha"
+    ESTORNO = "estorno"
 
 
 class DestinoRendimento(str, enum.Enum):

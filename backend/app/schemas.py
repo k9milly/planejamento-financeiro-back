@@ -205,6 +205,11 @@ class LancamentoBase(BaseModel):
 # Tipos que dependem de saber qual carteira foi afetada.
 TIPOS_COM_DESTINO = {TipoLancamento.RENDIMENTO, TipoLancamento.PERDA}
 
+# Tipos que pertencem a um gasto, e por isso podem dizer de qual categoria. No
+# estorno ela decide de qual gasto o valor sai (ADR-21): é opcional na API,
+# para a importação poder trazer estorno sem categoria, mas a tela pede.
+TIPOS_COM_CATEGORIA = {TipoLancamento.SAIDA, TipoLancamento.ESTORNO}
+
 
 def validar_coerencia(
     tipo: TipoLancamento,
@@ -237,8 +242,8 @@ def validar_coerencia(
     if tipo not in TIPOS_COM_DESTINO and destino is not None:
         raise erro("'destino' só se aplica a rendimento e perda.")
 
-    if tipo is not TipoLancamento.SAIDA and categoria_id is not None:
-        raise erro("Somente lançamentos do tipo saída podem ter categoria.")
+    if tipo not in TIPOS_COM_CATEGORIA and categoria_id is not None:
+        raise erro("Somente saídas e estornos podem ter categoria.")
 
     if tipo is not TipoLancamento.SAIDA and forma_pagamento is not None:
         raise erro("'forma_pagamento' só se aplica a lançamentos do tipo saída.")
@@ -328,7 +333,14 @@ def validar_conta_compativel(
     fatura (que é uma transferência, não uma saída) — então toda saída, seja
     qual for a forma de pagamento, e todo lançamento que não seja saída ou
     transferência, exige conta corrente. Só a saída no crédito exige cartão.
+
+    **O estorno é a exceção, e vale nos dois** (ADR-21). A regra não é violada:
+    ela diz que dinheiro não *sai* de um cartão, e o estorno faz o contrário —
+    entra, e a dívida diminui. Numa conta corrente, é o dinheiro que volta.
     """
+    if tipo is TipoLancamento.ESTORNO:
+        return
+
     exige_cartao = (
         tipo is TipoLancamento.SAIDA and forma_pagamento is FormaPagamento.CREDITO
     )
@@ -619,7 +631,13 @@ class ResumoMesOut(BaseModel):
     mes: int
     nome_mes: str
     entradas: Decimal
+    # **Líquida**: gastos menos estornos. Para o gasto bruto, some `estornos`
+    # de volta. Pode ser negativa num mês com mais estorno que gasto (ADR-21).
     saidas: Decimal
+    # Quanto foi estornado no mês — o que já está descontado em `saidas`. Vem
+    # junto para o abatimento não ficar escondido: a tela pode mostrar "Saídas
+    # R$ 900 (já descontados R$ 100 de estornos)".
+    estornos: Decimal
     guardado_no_mes: Decimal
     saldo: Decimal
     saldo_inicial: Decimal
@@ -645,7 +663,8 @@ class ResumoAnoOut(BaseModel):
     total_guardado: Decimal
     saldo_final: Decimal
     total_entradas: Decimal
-    total_saidas: Decimal
+    total_saidas: Decimal  # líquido de estornos, como `saidas` de cada mês
+    total_estornos: Decimal
     por_conta: list[CarteirasContaOut]
     por_cartao: list[CarteirasContaOut]
     meses: list[ResumoMesOut]

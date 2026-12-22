@@ -232,12 +232,17 @@ def _total_comprometido(
     Então aqui é soma direta sobre `Lancamento`, sem passar pelo ano: pega
     tudo com data **depois do último dia do mês consultado**, em qualquer ano.
 
-    ## Por que só saída e transferência
+    ## Quais tipos entram, e por que a lista cresce
 
-    Num cartão, saída é compra (aumenta a dívida) e transferência de entrada é
-    pagamento de fatura (diminui). Os outros tipos não existem em conta de
-    cartão — `validar_conta_compativel` recusa entrada, rendimento e o resto
-    ali (ADR-0002). Então estes dois são o conjunto completo, não uma amostra.
+    Num cartão, a saída é compra e aumenta a dívida. Diminuem a dívida a
+    transferência de entrada (pagamento de fatura) e o **estorno** (ADR-21).
+    `validar_conta_compativel` recusa o resto ali (ADR-0002).
+
+    Esta lista **já esteve errada**: a 15b a escreveu como "o conjunto
+    completo" com só saída e transferência, e o estorno a tornou falsa no dia
+    em que existiu — comprar R$ 100 e devolver R$ 100 em dezembro deixava
+    R$ 100 "comprometidos" em novembro. Quem acrescentar um tipo que mexe no
+    saldo do cartão precisa passar por aqui.
 
     ## O resultado pode ser negativo, e fica assim
 
@@ -260,6 +265,10 @@ def _total_comprometido(
                     Lancamento.tipo == TipoLancamento.TRANSFERENCIA,
                     Lancamento.conta_destino_id == cartao_id,
                 ),
+                and_(
+                    Lancamento.tipo == TipoLancamento.ESTORNO,
+                    Lancamento.conta_id == cartao_id,
+                ),
             ),
         )
         .all()
@@ -267,6 +276,7 @@ def _total_comprometido(
 
     saldo_futuro = sum(
         (
+            # Só a saída aumenta a dívida; transferência e estorno a diminuem.
             lanc.valor if lanc.tipo is TipoLancamento.SAIDA else -lanc.valor
             for lanc in futuras
         ),

@@ -152,9 +152,11 @@ async def previa(
         if duplicado:
             ja_importadas += 1
 
+        # Estorno também ganha sugestão: é a categoria que decide de qual
+        # gasto o valor sai (ADR-21), e deixá-lo sem ela abateria só o total.
         categoria = (
             _sugerir_categoria(transacao.descricao, regras)
-            if transacao.saida
+            if transacao.saida or transacao.estorno
             else None
         )
 
@@ -165,12 +167,22 @@ async def previa(
                 valor=transacao.valor,
                 descricao=transacao.descricao,
                 tipo_sugerido=(
-                    TipoLancamento.SAIDA if transacao.saida else TipoLancamento.ENTRADA
+                    TipoLancamento.ESTORNO
+                    if transacao.estorno
+                    else TipoLancamento.SAIDA
+                    if transacao.saida
+                    else TipoLancamento.ENTRADA
                 ),
                 categoria_sugerida_id=categoria.id if categoria else None,
                 categoria_sugerida_nome=categoria.nome if categoria else None,
+                # Estorno **não** tem forma de pagamento: só saída tem. Sugerir
+                # `credito` aqui faria o front devolvê-la na confirmação, e a
+                # linha seria recusada com 422 por uma regra que ele não tem
+                # como adivinhar.
                 forma_pagamento_sugerida=(
-                    FormaPagamento.CREDITO if transacao.no_credito else None
+                    FormaPagamento.CREDITO
+                    if transacao.no_credito and not transacao.estorno
+                    else None
                 ),
                 duplicado=duplicado,
                 possivel_repetido=(

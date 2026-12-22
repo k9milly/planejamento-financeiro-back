@@ -52,7 +52,13 @@ class TotaisMes:
     # Movimentações de verdade: só o que entrou ou saiu do seu patrimônio.
     # Transferências entre contas suas ficam fora de propósito.
     entradas: Decimal = ZERO
+    # **Líquida**: gastos menos estornos (ADR-21). Pode ficar negativa num mês
+    # com mais estorno que gasto, e isso fica assim — é verdadeiro, e
+    # arredondar para zero esconderia dinheiro que voltou.
     saidas: Decimal = ZERO
+    # O bruto que foi abatido de `saidas`. Existe só para o abatimento não
+    # ficar escondido: quem quiser o gasto bruto soma de volta.
+    estornos: Decimal = ZERO
     rendimentos: Decimal = ZERO
     perdas: Decimal = ZERO
 
@@ -152,6 +158,24 @@ def calcular_totais_mes(
             totais.saidas += valor
             nome = lanc.categoria.nome if lanc.categoria else "Sem categoria"
             por_categoria[nome] += valor
+
+        elif lanc.tipo is TipoLancamento.ESTORNO:
+            # Dinheiro que voltou de um gasto. Na carteira é como uma entrada —
+            # numa conta corrente o saldo sobe, num cartão a dívida cai e a
+            # fatura do mês abaixa —, mas nos totais é o contrário: abate o
+            # gasto em vez de contar como receita (ADR-21).
+            #
+            # O abatimento é no mês **da data do estorno**, não no da compra
+            # original. Não há vínculo com a compra, de propósito: a fatura
+            # importada não diz qual compra está sendo estornada.
+            conta.saldo += valor
+            totais.saidas -= valor
+            totais.estornos += valor
+            nome = lanc.categoria.nome if lanc.categoria else None
+            if nome is not None:
+                # Sem categoria, abate só o total de saídas: não há de qual
+                # gasto tirar, e inventar "Sem categoria" negativa seria pior.
+                por_categoria[nome] -= valor
 
         elif lanc.tipo is TipoLancamento.GUARDADO:
             conta.saldo -= valor
