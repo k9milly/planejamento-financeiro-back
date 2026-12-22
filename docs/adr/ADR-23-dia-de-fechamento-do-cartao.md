@@ -3,6 +3,12 @@
 **Status:** proposto (22/12/2026). Escolhas já confirmadas pela Kamilly estão
 marcadas como **(confirmado)**.
 
+**Revisto no mesmo dia, depois do primeiro merge:** a versão inicial guardava
+um único dia de fechamento por cartão, e mudá-lo reescrevia o passado. A
+Kamilly disse que quer poder mudar os dias quando o banco mudar, e escolheu o
+**histórico por fatura** **(confirmado)**. Os dias de fechamento **e de
+vencimento** passam a ter histórico (ver "Os dias vivem num histórico").
+
 **Revisa:** o trecho "O que fica fora do escopo (de propósito)" do `ADR-0003`,
 que dizia que o fechamento era "uma extensão natural, não uma mudança de
 arquitetura — vale abrir um ADR novo quando/se isso for pedido". É este. O
@@ -38,23 +44,82 @@ coisa a corrigir.
 
 ## Decisão
 
-### Cada cartão ganha o `dia_fechamento_fatura`
+### Os dias vivem num histórico, e não num campo do cartão
 
-Um campo novo em `Conta`, ao lado do `dia_vencimento_fatura`:
+O fechamento e o vencimento de um cartão podem mudar com o tempo, e a fatura
+de um mês antigo tem que continuar com os dias que valiam **naquele mês**. Por
+isso eles saem de `Conta` e vão para uma tabela, uma linha por mudança:
 
 ```python
-dia_fechamento_fatura: Mapped[int | None] = mapped_column(Integer, nullable=True)
-# CHECK: dia_fechamento_fatura IS NULL OR dia_fechamento_fatura BETWEEN 1 AND 31
+class CicloFatura(ComEspaco, Base):   # ADR-15: isolada por espaço, como o resto
+    __tablename__ = "ciclos_fatura"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conta_id: Mapped[int] = mapped_column(ForeignKey("contas.id", ondelete="CASCADE"))
+    # Primeiro dia do mês da FATURA a partir da qual estes dias valem.
+    vigente_desde: Mapped[date] = mapped_column(Date, nullable=False)
+    dia_vencimento: Mapped[int] = mapped_column(Integer, nullable=False)       # 1..31
+    dia_fechamento: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 1..31, ou null
+    # UNIQUE (conta_id, vigente_desde); CHECKs de 1 a 31
 ```
 
-- Só vale para `cartao_credito`, como o vencimento. Em conta corrente, `422`.
-- **Opcional**, e `null` é válido para sempre. Cartão sem o campo continua
-  funcionando exatamente como hoje (ver "Compatibilidade"). Isso importa por
-  dois motivos: os cartões que já existem não têm o dado, e a Kamilly pode
-  preferir não preencher para algum cartão.
+**Quais dias valem para a fatura de `M`:** a linha com a maior `vigente_desde`
+que não passe do mês `M`. Se `M` for **anterior a todas** as linhas, vale a mais
+antiga, que por isso funciona como a base do cartão: é nela que "valer desde o
+início" se apoia, e não precisa de data especial.
+
+- O vencimento tem o mesmo histórico, porque ele também decide em que mês a
+  fatura cai e em que dia o pagamento é lançado quando a data não é informada.
+- `dia_fechamento` é **opcional** (`null`): cartão sem o dado se comporta como
+  hoje (ver "Compatibilidade"). Só vale para `cartao_credito`; em conta
+  corrente, `422`.
 - Dia que não existe no mês (31 em fevereiro) cai no último dia dele, a mesma
   regra do vencimento.
-- Mudança de migração: uma coluna nullable, sem preencher dado nenhum.
+- `contas.dia_vencimento_fatura` deixa de ser lido: a fonte única passa a ser o
+  histórico, para não haver dois lugares dizendo o dia. A coluna fica até a
+  migração de limpeza que já está prevista para a `FaturaMensal`. `ContaOut`
+  continua devolvendo `dia_vencimento_fatura`, agora calculado como "o que vale
+  para o mês de hoje", para o front que está no ar não perceber a troca.
+
+### Como mudar um dia
+
+Pelo `PATCH /contas/{id}`, que já existe, com os campos `dia_vencimento_fatura`
+e `dia_fechamento_fatura` e **um novo, `vigente_desde`**:
+
+```ts
+// PATCH /contas/{id}
+interface ContaAtualizar {
+  // ... campos de hoje ...
+  dia_vencimento_fatura?: number;
+  dia_fechamento_fatura?: number | null;
+  vigente_desde?: string;   // "AAAA-MM": a partir de qual fatura os dias valem
+}
+```
+
+| `vigente_desde` | O que acontece |
+| --- | --- |
+| `"2027-03"` | Cria (ou troca) a linha de março de 2027. As faturas anteriores **não mudam**. É o caso "o banco mudou o dia". |
+| omitido, cartão com **uma** linha | Troca os dias da linha única, valendo para tudo. É o caso "errei o dia no cadastro", e é exatamente o comportamento de hoje, então o front que está no ar não muda. |
+| omitido, cartão com **mais de uma** linha | `422`: "informe a partir de qual fatura valem os dias". Trocar tudo apagaria o histórico sem a pessoa ter pedido. |
+
+Mudar só um dos dois campos copia o outro da linha que valia naquela fatura.
+
+Duas rotas pequenas completam, para a tela poder mostrar e desfazer:
+
+- `GET /contas/{id}/ciclos-fatura`: o histórico, do mais antigo ao mais novo.
+- `DELETE /contas/{id}/ciclos-fatura/{ciclo_id}`: desfaz uma mudança, e as
+  faturas voltam a usar a linha anterior. A linha-base (a mais antiga) não pode
+  ser apagada: `422`.
+
+**Uma mudança não pode fazer uma fatura fechar antes da anterior.** Ao salvar,
+o back confere que o fechamento da fatura `M` nunca é anterior ao da `M−1`,
+com os dias de cada uma, para a primeira fatura da mudança e para a seguinte a
+ela. Senão `422`. Sem isso, uma compra poderia ficar sem fatura ou em duas.
+
+**Mudar dias não mexe em nenhum saldo.** O saldo do cartão e as aberturas de
+ano nunca dependem do fechamento, só a **classificação** de compra e estorno
+por fatura, e isso é derivado a cada leitura. Por isso editar o histórico de um
+cartão que tem ano arquivado não corrompe nada guardado.
 
 ### A que fatura uma compra pertence
 
@@ -80,7 +145,10 @@ do fechamento.
 A regra para achar o fechamento da fatura de `M`: se o dia de vencimento é
 **maior** que o de fechamento, o fechamento é no próprio mês `M`; se for
 **menor ou igual**, é no mês anterior (dezembro do ano anterior, para
-janeiro). Comparam-se os dias nominais, antes do ajuste de mês curto.
+janeiro). Comparam-se os dias nominais, antes do ajuste de mês curto, e **os dias são os
+que valem para a fatura de `M`** (do histórico). Como cada fatura calcula o seu
+próprio fechamento, o ciclo de `M` vai do fechamento de `M−1`, exclusive, ao de
+`M`, inclusive, mesmo quando os dias mudaram entre as duas.
 
 ### O que é o valor em aberto da fatura de `M`
 
@@ -164,7 +232,7 @@ que pode crescer.
 
 ## Compatibilidade e o que NÃO muda
 
-- **Cartão sem `dia_fechamento_fatura`** (`null`): `a_faturar` é zero,
+- **Cartão cujos dias vigentes não têm fechamento** (`null`): `a_faturar` é zero,
   `valor_em_aberto` é o de hoje, os campos novos vêm `null`, o alerta é o de
   hoje. Nenhum dado de produção muda até a Kamilly preencher o campo.
 - **Gastos do mês, categorias, orçamento e saldo do cartão** continuam por
@@ -191,13 +259,13 @@ se deve é o erro que mais engana, e vale aqui também.
 
 ## Consequências
 
-- **Mudar o dia de fechamento muda o passado.** Como a fatura nunca é gravada,
-  trocar `dia_fechamento_fatura` reclassifica todos os lançamentos do cartão, e
-  faturas antigas mudam de valor. É o preço de não guardar número (`ADR-0003`) e
-  quase sempre é o que se quer: o dia certo corrige o histórico inteiro. Mas
-  vale o front avisar ao salvar a alteração de um cartão que já tem lançamentos.
-  Se algum banco mudar o dia no meio da vida do cartão, será preciso um
-  "vigente desde"; **fica fora deste ADR**.
+- **Mudar um dia não reescreve o passado**, desde que a pessoa diga a partir de
+  qual fatura ele vale. O que ela perde é só ter que escolher: a tela precisa
+  perguntar "a partir de qual fatura?" quando o cartão já tem lançamentos, com a
+  próxima fatura como sugestão, e oferecer "corrigir desde o início" para o erro
+  de cadastro. Como as faturas nunca são gravadas, **qualquer** mudança do
+  histórico (inclusive apagar uma linha) recalcula, na leitura, as faturas
+  afetadas; nenhum dado guardado fica velho.
 - **O dia é fixo por mês.** Bancos às vezes fecham em dia diferente quando o
   fechamento cai em fim de semana ou feriado. O app não sabe disso, e uma
   compra no dia do "pulo" pode cair na fatura errada em relação ao banco. É a
@@ -230,6 +298,13 @@ se deve é o erro que mais engana, e vale aqui também.
   situação). É a saída óbvia, e foi a razão do `FaturaMensal`, que o `ADR-22`
   teve que parar de ler justamente por poder divergir dos lançamentos. Recusada
   pelos mesmos motivos do `ADR-0003`.
+- **Um dia só por cartão, em `Conta`** (a primeira versão deste ADR). É mais
+  simples, mas mudar o dia reescreve todas as faturas antigas, e meses pagos
+  podem voltar a `parcial`. Recusada pela Kamilly ao dizer que quer poder
+  mudar os dias quando o banco mudar.
+- **Guardar o dia em cada lançamento ou em cada fatura.** Resolveria a mudança,
+  mas é o dado derivado gravado que os ADRs 0003 e 22 recusam, e voltaria a
+  poder divergir.
 - **Exigir o dia de fechamento em todo cartão.** Resolveria o modo duplo
   (`null` e preenchido), mas quebraria os cartões existentes e obrigaria a
   Kamilly a preencher antes de usar o resto do app.
@@ -243,58 +318,94 @@ se deve é o erro que mais engana, e vale aqui também.
 - Ler o **fechamento da própria fatura em PDF** na importação do `ADR-12` e
   sugerir o `dia_fechamento_fatura` ao cartão. É a forma mais confiável de
   descobrir o dia certo, e merece ser a primeira extensão.
-- "Vigente desde" para o dia de fechamento mudar sem reescrever o passado.
 - Fechamento em dia útil / feriado.
 - Relaxar a data do pagamento para antes do mês da fatura (`ADR-22`).
 
 ## Plano de implementação (Fase 17 do PLANO-BACKEND)
 
-1. **Migração:** coluna `dia_fechamento_fatura` em `contas`, nullable, com o
-   `CHECK`. Fazer backup antes (regra do projeto) e rodar o `scripts.migrar`.
-2. **`services/fatura.py`:** funções puras, sem banco, fáceis de testar:
-   `data_de_fechamento(ano, mes, dia_fechamento, dia_vencimento)`,
-   `data_de_vencimento(ano, mes, dia_vencimento)` e `fatura_da_compra(data,
-   dia_fechamento, dia_vencimento) -> (ano, mes)`.
-3. **`routers/faturas.py`:** `_valor_em_aberto` passa a subtrair `a_faturar`;
+Duas entregas, para a primeira poder ir ao ar sem mudar nenhum número.
+
+### 17a — O histórico de dias (nenhum cálculo muda)
+
+1. **Migração:** tabela `ciclos_fatura` com `UNIQUE (conta_id, vigente_desde)`
+   e os `CHECK` de 1 a 31. Para cada cartão que já existe, **uma linha-base**
+   com o `dia_vencimento_fatura` atual e `dia_fechamento` nulo. Backup antes
+   (regra do projeto) e `scripts.migrar`.
+2. **Isolamento (ADR-15):** a tabela entra como `ComEspaco`. O teste de varredura
+   de isolamento se recusa a rodar com tabela protegida vazia, então a fixture
+   `dois_espacos` precisa semear linhas nela.
+3. **`services/ciclos.py`:** `ciclo_vigente(db, conta_id, ano, mes)`, a regra
+   "a maior `vigente_desde` que não passe de `M`, ou a mais antiga".
+4. **`routers/contas.py` e `schemas.py`:** `PATCH` com `vigente_desde` e
+   `dia_fechamento_fatura`, as duas regras da tabela de "Como mudar um dia", a
+   validação de que o fechamento não recua, `GET` e `DELETE` de
+   `/contas/{id}/ciclos-fatura`. A criação do cartão grava a linha-base.
+5. Tudo que lia `dia_vencimento_fatura` (fatura, alertas, `ContaOut`) passa a
+   ler o histórico, para o mês certo.
+
+Depois da 17a o app se comporta **exatamente como antes**, e todos os testes
+atuais passam sem mudar uma linha. É a prova de que a troca de fonte não
+alterou nada.
+
+### 17b — O fechamento muda a fatura
+
+6. **`services/fatura.py`:** funções puras, sem banco: `data_de_fechamento`,
+   `data_de_vencimento` e `fatura_da_compra`, todas recebendo os dias vigentes.
+7. **`routers/faturas.py`:** `_valor_em_aberto` subtrai o `a_faturar`;
    `FaturaOut` ganha os campos novos; `pagar` não muda a regra.
-4. **`schemas.py` e `routers/contas.py`:** `dia_fechamento_fatura` em
-   `ContaIn`/`ContaOut`/`ContaEditar`, só para cartão.
-5. **`routers/alertas.py`:** avisar só fatura fechada, ou de cartão sem
+8. **`routers/alertas.py`:** avisar só fatura fechada, ou de cartão sem
    fechamento.
-6. **Conferência de produção, só de leitura**, no mesmo molde de
-   `scripts/conferir_situacao_fatura.py`: para cada mês já pago, mostrar a
-   situação antes e depois de usar o dia de fechamento real. **Nada é
-   alterado**; a Kamilly vê a lista antes de preencher o dia no cartão.
-7. Documentar em `CONTRATO-API.md`, atualizar a spec e exportar o
-   `openapi.json` de novo para o front.
+9. **Conferência de produção, só de leitura**, no molde de
+   `scripts/conferir_situacao_fatura.py`: para cada mês já pago, a situação antes
+   e depois de aplicar os dias reais. **Nada é alterado**; a Kamilly vê a lista
+   antes de preencher qualquer dia no cartão.
+10. `CONTRATO-API.md`, spec, e o `openapi.json` exportado de novo para o front.
 
 ### Testes
 
+**17a**
+- `ciclo_vigente`: mês antes da linha-base (usa a base), no mês da mudança, depois
+  dela, e com três linhas.
+- `PATCH` com `vigente_desde` cria a linha e **não muda** a fatura de mês
+  anterior; sem `vigente_desde` e com uma linha troca os dois dias; sem
+  `vigente_desde` e com várias linhas dá `422`.
+- Mudança que faria uma fatura fechar antes da anterior: `422`.
+- `DELETE` da linha-base: `422`; `DELETE` de outra volta à linha anterior.
+- `dia_fechamento_fatura` em conta corrente: `422`.
+- Isolamento: um espaço não vê nem altera o histórico de outro.
+- O front que está no ar: um `PATCH` só com `dia_vencimento_fatura`, num cartão
+  de uma linha, faz o que sempre fez.
+
+**17b**
 - `data_de_fechamento`: vencimento maior que o fechamento (mesmo mês), menor e
   igual (mês anterior), janeiro (dezembro do ano anterior), dia 31 em fevereiro e
-  em ano bissexto.
+  ano bissexto.
 - `fatura_da_compra`: o **dia do fechamento fica na fatura que fecha**; o dia
   seguinte vai para a próxima; virada de ano; estorno segue a mesma regra.
 - O exemplo deste ADR, inteiro: compras de 20/09, 25/09 e 26/09, pagamento em
   02/10, `valor_em_aberto(out)` = 0, `situacao` = `paga`, `a_faturar` = 80.
+- **Mudança de dias no meio do ano:** com fechamento dia 25 até setembro e dia 2
+  a partir de outubro, nenhuma compra fica sem fatura nem em duas, e as faturas
+  antigas têm o mesmo valor de antes da mudança.
 - **Invariante:** `total_comprometido` é igual com e sem fechamento, para o
   mesmo cartão e mês.
-- Cartão sem `dia_fechamento_fatura`: todos os testes atuais de fatura passam
-  sem mudar uma linha. É a prova da compatibilidade.
 - Pagamento parcial e pagamento em dobro continuam recusados como no `ADR-22`.
 - Mês de virada: fatura de janeiro com compras de dezembro do ano anterior,
   vinda de **outro** `ano_id`.
 - Alertas: fatura aberta não alerta; fatura fechada com valor alerta; cartão
   sem fechamento alerta como hoje.
-- `ContaIn` com `dia_fechamento_fatura` em conta corrente: `422`.
 - Mutação (o padrão do projeto): trocar "depois do fechamento" por "a partir do
-  fechamento", ignorar a virada de ano e não subtrair o `a_faturar` devem fazer
-  pelo menos um teste falhar.
+  fechamento", ignorar a virada de ano, não subtrair o `a_faturar` e usar o dia
+  **atual** em vez do vigente na fatura devem fazer pelo menos um teste falhar.
 
 ### Dados de produção
 
-Nada muda sozinho. Depois do deploy, com os dias reais do Mercado Pago e do
-Nubank, a Kamilly preenche o campo em cada cartão, e a conferência de leitura
-do item 6 deve mostrar os seis meses antes `parcial` agora `paga`. Se algum
-continuar `parcial`, ou o dia está errado, ou é um pagamento realmente parcial,
-e os dois casos pedem olhar o mês, não corrigir o dado.
+A 17a não muda nenhum número. Depois da 17b, com os dias reais do Mercado Pago e
+do Nubank, a Kamilly preenche o fechamento em cada cartão (a conferência de
+leitura do item 9 mostra antes o que vai acontecer), e os seis meses que hoje
+aparecem `parcial` devem passar a `paga`. Se algum continuar `parcial`, ou o dia
+está errado, ou é um pagamento realmente parcial, e os dois casos pedem olhar o
+mês, não corrigir o dado.
+
+O Mercado Pago fecha dia 2 (informado pela Kamilly em 22/12/2026). O vencimento
+dele e os dois dias do Nubank ainda precisam ser confirmados.
