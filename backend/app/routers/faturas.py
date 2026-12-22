@@ -1,9 +1,10 @@
-"""Endpoints da fatura do cartão de crédito: vencimento, pagar, desfazer.
+"""Endpoints da fatura do cartão de crédito: ver, pagar, e (obsoleto) desfazer.
 
-Molde de `routers/gastos_fixos.py` — mesma ideia de "modelo + situação mensal
-+ pagar/desfazer idempotentes" — só que a fatura não guarda um valor: ele é
-sempre recalculado a partir dos lançamentos (ver ADR-0003, "Por que não
-calcular 'em aberto' a partir de um campo guardado").
+A fatura **não guarda nada**: nem o valor, nem a situação. O valor é sempre
+recalculado dos lançamentos (ADR-0003), e desde o ADR-22 a situação também —
+"paga" deixou de ser um registro gravado e virou consequência do valor em
+aberto e dos pagamentos do mês. Um pagamento é só um lançamento, e desfazê-lo é
+apagá-lo.
 """
 
 from __future__ import annotations
@@ -21,22 +22,21 @@ from app.deps import obter_ano, obter_ano_editavel
 from app.models import (
     Ano,
     Conta,
-    FaturaMensal,
     Lancamento,
-    SituacaoGastoFixo,
     TipoConta,
     TipoLancamento,
 )
 from app.routers.anos import aberturas_do_ano
 from app.schemas import FaturaOut, FaturaPagar, LancamentoOut
 from app.services.calculos import calcular_ano
+from app.services.fatura import pagamentos_do_mes, situacao_da_fatura, travar_cartao
 
 router = APIRouter(
     prefix="/anos/{ano}/cartoes/{cartao_id}/fatura", tags=["fatura do cartão"]
 )
 
 
-@router.get("/{mes}", response_model=FaturaOut, summary="Fatura em aberto do mês")
+@router.get("/{mes}", response_model=FaturaOut, summary="Fatura do mês")
 def obter(
     cartao_id: int,
     mes: int = Path(..., ge=1, le=12),
@@ -57,8 +57,8 @@ def obter(
             ),
         )
 
-    registro = _registro(cartao.id, ano_ref.id, mes, db)
     em_aberto = _valor_em_aberto(cartao.id, mes, ano_ref, db)
+    pagamentos = pagamentos_do_mes(db, cartao.id, ano_ref.id, mes)
     return FaturaOut(
         cartao_id=cartao.id,
         ano=ano_ref.ano,
@@ -67,8 +67,9 @@ def obter(
         total_comprometido=_total_comprometido(
             cartao.id, mes, ano_ref, db, em_aberto
         ),
-        situacao=registro.situacao if registro else SituacaoGastoFixo.PENDENTE,
-        lancamento_id=registro.lancamento_id if registro else None,
+        total_pago_no_mes=sum((p.valor for p in pagamentos), Decimal("0.00")),
+        situacao=situacao_da_fatura(em_aberto, pagamentos),
+        pagamentos=[LancamentoOut.model_validate(p) for p in pagamentos],
         dia_vencimento=cartao.dia_vencimento_fatura,
     )
 
@@ -77,7 +78,7 @@ def obter(
     "/{mes}/pagar",
     response_model=LancamentoOut,
     status_code=status.HTTP_201_CREATED,
-    summary="Paga a fatura em aberto e gera a transferência",
+    summary="Registra um pagamento da fatura",
 )
 def pagar(
     cartao_id: int,
@@ -86,67 +87,81 @@ def pagar(
     ano_ref: Ano = Depends(obter_ano_editavel),
     db: Session = Depends(get_db),
 ) -> Lancamento:
-    """Transforma a fatura em aberto numa transferência de verdade.
+    """Cria **um** lançamento de pagamento. Pode haver vários por mês.
 
-    É idempotente: chamar duas vezes não duplica o lançamento nem desconta o
-    saldo da conta pagadora duas vezes.
+    - `origem: "conta"` (padrão): `TRANSFERENCIA` de uma conta corrente sua
+      para o cartão. Não mexe em entradas nem saídas — o dinheiro só trocou
+      de conta.
+    - `origem: "terceiro"`: `ENTRADA` na própria conta-cartão, quando outra
+      pessoa paga (um pix de alguém direto para o cartão). Conta como entrada
+      do mês: é dinheiro que você recebeu e usou para pagar. Nenhuma conta sua
+      perde saldo.
+
+    ## O que substitui a idempotência
+
+    Antes, chamar duas vezes devolvia o mesmo pagamento. Isso impedia o
+    pagamento em dobro, e o custo foi grande: um pagamento por mês, para
+    sempre, e a situação "paga" gravada mesmo com valor novo em aberto. Agora
+    a proteção é o próprio valor. Depois do primeiro pagamento o em aberto
+    cai, e um segundo clique passa do limite e é recusado (`422`) — ou, sem
+    `valor`, encontra "nada em aberto".
+
+    Isso só funciona se o valor for lido **depois** de o pagamento anterior
+    ter sido gravado, e por isso a primeira coisa que esta rota escreve é a
+    trava do cartão (`travar_cartao`). Dois cliques simultâneos não se
+    cruzam: o segundo espera o primeiro terminar e então lê o valor já
+    descontado.
     """
+    dados = dados or FaturaPagar()
     cartao = _obter_cartao(cartao_id, db)
-    registro = _registro(cartao.id, ano_ref.id, mes, db)
 
-    if registro and registro.lancamento_id:
-        existente = db.get(Lancamento, registro.lancamento_id)
-        if existente is not None:
-            return existente
+    data_pagamento = _data_do_pagamento(dados.data, cartao, ano_ref, mes)
+    conta_pagamento = (
+        _conta_de_origem(dados, cartao, db) if dados.origem == "conta" else None
+    )
 
-    conta_pagamento_id = (
-        dados.conta_pagamento_id if dados else None
-    ) or cartao.conta_pagamento_padrao_id
-    if conta_pagamento_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                "Este cartão não tem conta de pagamento padrão — informe de "
-                "qual conta a fatura sai."
-            ),
-        )
-    conta_pagamento = db.get(Conta, conta_pagamento_id)
-    if conta_pagamento is None or conta_pagamento.tipo is not TipoConta.CORRENTE:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="A conta de pagamento precisa ser uma conta corrente.",
-        )
+    travar_cartao(db, cartao.id)
+    em_aberto = _valor_em_aberto(cartao.id, mes, ano_ref, db)
 
-    valor = _valor_em_aberto(cartao.id, mes, ano_ref, db)
-    if valor <= 0:
+    if em_aberto <= 0:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Não há fatura em aberto para pagar neste mês.",
         )
+    valor = dados.valor if dados.valor is not None else em_aberto
+    if valor > em_aberto:
+        # Recusado de propósito: é mais fácil errar digitando do que querer
+        # pagar a mais. Quem tem crédito de verdade registra como estorno.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"O valor informado (R$ {valor}) é maior que o que está em "
+                f"aberto (R$ {em_aberto})."
+            ),
+        )
 
-    # O dia de vencimento pode não existir no mês (ex.: dia 31 em fevereiro).
-    ultimo_dia = calendar.monthrange(ano_ref.ano, mes)[1]
-    dia = min(cartao.dia_vencimento_fatura or ultimo_dia, ultimo_dia)
-
-    lancamento = Lancamento(
-        ano_id=ano_ref.id,
-        conta_id=conta_pagamento.id,
-        conta_destino_id=cartao.id,
-        mes=mes,
-        data=date(ano_ref.ano, mes, dia),
-        valor=valor,
-        tipo=TipoLancamento.TRANSFERENCIA,
-        descricao=f"Pagamento da fatura — {cartao.nome}",
-    )
+    if conta_pagamento is not None:
+        lancamento = Lancamento(
+            ano_id=ano_ref.id,
+            conta_id=conta_pagamento.id,
+            conta_destino_id=cartao.id,
+            mes=mes,
+            data=data_pagamento,
+            valor=valor,
+            tipo=TipoLancamento.TRANSFERENCIA,
+            descricao=f"Pagamento da fatura — {cartao.nome}",
+        )
+    else:
+        lancamento = Lancamento(
+            ano_id=ano_ref.id,
+            conta_id=cartao.id,
+            mes=mes,
+            data=data_pagamento,
+            valor=valor,
+            tipo=TipoLancamento.ENTRADA,
+            descricao=f"Pagamento da fatura — {cartao.nome}{_quem_pagou(dados)}",
+        )
     db.add(lancamento)
-    db.flush()  # precisa do id antes de vincular
-
-    if registro is None:
-        registro = FaturaMensal(cartao_id=cartao.id, ano_id=ano_ref.id, mes=mes)
-        db.add(registro)
-    registro.situacao = SituacaoGastoFixo.PAGO
-    registro.lancamento_id = lancamento.id
-
     db.commit()
     db.refresh(lancamento)
     return lancamento
@@ -154,27 +169,34 @@ def pagar(
 
 @router.post(
     "/{mes}/desfazer",
-    status_code=status.HTTP_204_NO_CONTENT,
-    summary="Desfaz o pagamento e remove o lançamento gerado",
+    status_code=status.HTTP_410_GONE,
+    deprecated=True,
+    summary="OBSOLETA — apague o lançamento do pagamento",
 )
 def desfazer(
     cartao_id: int,
     mes: int = Path(..., ge=1, le=12),
     ano_ref: Ano = Depends(obter_ano_editavel),
-    db: Session = Depends(get_db),
 ) -> None:
-    cartao = _obter_cartao(cartao_id, db)
-    registro = _registro(cartao.id, ano_ref.id, mes, db)
-    if registro is None:
-        return
+    """Obsoleta desde o ADR-22. Responde sempre `410`.
 
-    if registro.lancamento_id:
-        lancamento = db.get(Lancamento, registro.lancamento_id)
-        if lancamento is not None:
-            db.delete(lancamento)
-    registro.lancamento_id = None
-    registro.situacao = SituacaoGastoFixo.PENDENTE
-    db.commit()
+    Desfazer um pagamento é apagar o lançamento dele, e a situação se recalcula
+    sozinha. A rota não ficou como estava porque ela dependia de a fatura
+    guardar um pagamento por mês, e isso acabou: com vários pagamentos, "o"
+    pagamento não existe mais.
+
+    **Por que `410` e não `204`:** uma rota que responde "feito" sem desfazer
+    nada é a pior saída possível — a pessoa acha que o pagamento sumiu e o
+    dinheiro continua descontado. Recusar com a instrução certa é honesto.
+    """
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail=(
+            "Esta rota foi aposentada. Para desfazer um pagamento, apague o "
+            "lançamento dele: DELETE /anos/{ano}/lancamentos/{id}, com o id "
+            "que vem em `pagamentos` na fatura do mês."
+        ),
+    )
 
 
 def _obter_cartao(cartao_id: int, db: Session) -> Conta:
@@ -187,18 +209,56 @@ def _obter_cartao(cartao_id: int, db: Session) -> Conta:
     return cartao
 
 
-def _registro(
-    cartao_id: int, ano_id: int, mes: int, db: Session
-) -> FaturaMensal | None:
-    return (
-        db.query(FaturaMensal)
-        .filter(
-            FaturaMensal.cartao_id == cartao_id,
-            FaturaMensal.ano_id == ano_id,
-            FaturaMensal.mes == mes,
+def _data_do_pagamento(
+    informada: date | None, cartao: Conta, ano_ref: Ano, mes: int
+) -> date:
+    """A data informada, ou o dia de vencimento do mês quando não houver.
+
+    Tem que ser **do mês da fatura**. A fatura é o saldo do cartão no fim do
+    mês, então um pagamento com data de outro mês não a abateria, e a pessoa
+    veria o dinheiro sair da conta com a fatura intacta.
+    """
+    if informada is not None:
+        if (informada.year, informada.month) != (ano_ref.ano, mes):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"A data do pagamento precisa estar em {mes:02d}/{ano_ref.ano}, "
+                    "o mês desta fatura. Um pagamento de outra data não abateria "
+                    "esta fatura."
+                ),
+            )
+        return informada
+
+    # O dia de vencimento pode não existir no mês (ex.: dia 31 em fevereiro).
+    ultimo_dia = calendar.monthrange(ano_ref.ano, mes)[1]
+    dia = min(cartao.dia_vencimento_fatura or ultimo_dia, ultimo_dia)
+    return date(ano_ref.ano, mes, dia)
+
+
+def _quem_pagou(dados: FaturaPagar) -> str:
+    """" (pago por Ana)", ou nada. Espaços em excesso não viram parênteses vazios."""
+    nome = " ".join((dados.pagador or "").split())
+    return f" (pago por {nome})" if nome else ""
+
+
+def _conta_de_origem(dados: FaturaPagar, cartao: Conta, db: Session) -> Conta:
+    conta_pagamento_id = dados.conta_pagamento_id or cartao.conta_pagamento_padrao_id
+    if conta_pagamento_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Este cartão não tem conta de pagamento padrão — informe de "
+                "qual conta a fatura sai."
+            ),
         )
-        .one_or_none()
-    )
+    conta = db.get(Conta, conta_pagamento_id)
+    if conta is None or conta.tipo is not TipoConta.CORRENTE:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A conta de pagamento precisa ser uma conta corrente.",
+        )
+    return conta
 
 
 def _valor_em_aberto(cartao_id: int, mes: int, ano_ref: Ano, db: Session) -> Decimal:
@@ -235,14 +295,15 @@ def _total_comprometido(
     ## Quais tipos entram, e por que a lista cresce
 
     Num cartão, a saída é compra e aumenta a dívida. Diminuem a dívida a
-    transferência de entrada (pagamento de fatura) e o **estorno** (ADR-21).
-    `validar_conta_compativel` recusa o resto ali (ADR-0002).
+    transferência de entrada, a **entrada** (pagamento feito por outra pessoa,
+    ADR-22) e o **estorno** (ADR-21). `validar_conta_compativel` recusa o resto
+    ali (ADR-0002).
 
-    Esta lista **já esteve errada**: a 15b a escreveu como "o conjunto
-    completo" com só saída e transferência, e o estorno a tornou falsa no dia
-    em que existiu — comprar R$ 100 e devolver R$ 100 em dezembro deixava
-    R$ 100 "comprometidos" em novembro. Quem acrescentar um tipo que mexe no
-    saldo do cartão precisa passar por aqui.
+    Esta lista **já esteve errada duas vezes**: a 15b a escreveu como "o
+    conjunto completo" com só saída e transferência, e o estorno a tornou falsa
+    no dia em que existiu — comprar R$ 100 e devolver R$ 100 em dezembro
+    deixava R$ 100 "comprometidos" em novembro. Quem acrescentar um tipo que
+    mexe no saldo do cartão precisa passar por aqui.
 
     ## O resultado pode ser negativo, e fica assim
 
@@ -266,7 +327,9 @@ def _total_comprometido(
                     Lancamento.conta_destino_id == cartao_id,
                 ),
                 and_(
-                    Lancamento.tipo == TipoLancamento.ESTORNO,
+                    Lancamento.tipo.in_(
+                        (TipoLancamento.ESTORNO, TipoLancamento.ENTRADA)
+                    ),
                     Lancamento.conta_id == cartao_id,
                 ),
             ),
@@ -276,7 +339,8 @@ def _total_comprometido(
 
     saldo_futuro = sum(
         (
-            # Só a saída aumenta a dívida; transferência e estorno a diminuem.
+            # Só a saída aumenta a dívida; transferência, entrada e estorno a
+            # diminuem.
             lanc.valor if lanc.tipo is TipoLancamento.SAIDA else -lanc.valor
             for lanc in futuras
         ),

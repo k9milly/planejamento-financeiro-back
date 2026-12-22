@@ -480,7 +480,16 @@ class TestFaturas:
         cartoes = {c["nome"]: c["saldo"] for c in abril["por_cartao"]}
         assert cartoes[cartao["nome"]] == "0.00"
 
-    def test_pagar_duas_vezes_nao_duplica(self, cliente, ano, conta, cartao):
+    def test_pagar_duas_vezes_nao_paga_em_dobro(self, cliente, ano, conta, cartao):
+        """Mudou no ADR-22, e o que o teste protege continua o mesmo.
+
+        Antes, a segunda chamada devolvia o pagamento que já existia. Agora a
+        proteção é o valor: depois do primeiro pagamento não há mais nada em
+        aberto, e o segundo clique é recusado. O que importa — não descontar
+        duas vezes — continua verdade; o jeito é que mudou. Os outros
+        cenários, inclusive o de dois cliques simultâneos, estão em
+        `test_pagamento_fatura.py`.
+        """
         cliente.post(
             "/anos/2026/lancamentos",
             json=_lanc(cartao, tipo="saida", valor="100", forma_pagamento="credito"),
@@ -493,7 +502,8 @@ class TestFaturas:
             f"/anos/2026/cartoes/{cartao['id']}/fatura/4/pagar",
             json={"conta_pagamento_id": conta["id"]},
         )
-        assert segundo.json()["id"] == primeiro.json()["id"]
+        assert primeiro.status_code == 201
+        assert segundo.status_code == 422
         assert len(cliente.get("/anos/2026/lancamentos?mes=4").json()) == 2  # compra + pagamento
 
     def test_usa_conta_pagamento_padrao_quando_nao_informada(
@@ -526,24 +536,26 @@ class TestFaturas:
         resposta = cliente.post(f"/anos/2026/cartoes/{cartao['id']}/fatura/4/pagar")
         assert resposta.status_code == 422
 
-    def test_desfazer_remove_o_lancamento_e_volta_a_pendente(
+    def test_desfazer_e_apagar_o_lancamento_do_pagamento(
         self, cliente, ano, conta, cartao
     ):
+        """Não há mais rota de desfazer: apagar o lançamento é desfazer (ADR-22)."""
         cliente.post(
             "/anos/2026/lancamentos",
             json=_lanc(cartao, tipo="saida", valor="80", forma_pagamento="credito"),
         )
-        cliente.post(
+        pagamento = cliente.post(
             f"/anos/2026/cartoes/{cartao['id']}/fatura/4/pagar",
             json={"conta_pagamento_id": conta["id"]},
-        )
-        assert cliente.post(
-            f"/anos/2026/cartoes/{cartao['id']}/fatura/4/desfazer"
+        ).json()
+        assert cliente.delete(
+            f"/anos/2026/lancamentos/{pagamento['id']}"
         ).status_code == 204
 
         estado = cliente.get(f"/anos/2026/cartoes/{cartao['id']}/fatura/4").json()
         assert estado["situacao"] == "pendente"
         assert estado["valor_em_aberto"] == "80.00"
+        assert estado["pagamentos"] == []
 
     def test_pagar_sem_fatura_em_aberto_e_rejeitado(self, cliente, ano, conta, cartao):
         resposta = cliente.post(

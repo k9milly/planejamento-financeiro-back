@@ -21,7 +21,6 @@ from app.database import get_db
 from app.models import (
     Ano,
     Conta,
-    FaturaMensal,
     GastoFixo,
     GastoFixoMensal,
     SituacaoGastoFixo,
@@ -117,15 +116,11 @@ def _de_gastos_fixos(
 
 
 def _de_faturas(ano_ref: Ano, hoje: date, db: Session) -> list[AlertaFaturaOut]:
-    pagas = {
-        registro.cartao_id
-        for registro in db.query(FaturaMensal).filter(
-            FaturaMensal.ano_id == ano_ref.id,
-            FaturaMensal.mes == hoje.month,
-            FaturaMensal.situacao == SituacaoGastoFixo.PAGO,
-        )
-    }
-
+    # Não há mais lista de "faturas pagas" para consultar (ADR-22). A fatura
+    # alerta enquanto houver valor em aberto, e só isso: pagar zera o valor, e
+    # uma compra nova o faz voltar — o alerta acompanha sem ninguém ter de
+    # lembrar de gravar nada. Antes, um registro "pago" silenciava o cartão o
+    # mês inteiro, mesmo com dinheiro novo em aberto.
     candidatos = []
     for cartao in db.query(Conta).filter(
         Conta.tipo == TipoConta.CARTAO_CREDITO, Conta.ativa.is_(True)
@@ -133,7 +128,7 @@ def _de_faturas(ano_ref: Ano, hoje: date, db: Session) -> list[AlertaFaturaOut]:
         # Cartão sem dia de vencimento é dado inconsistente (a API exige o
         # campo); aqui é só ignorado, para um registro estranho não derrubar a
         # lista inteira de alertas.
-        if cartao.dia_vencimento_fatura is None or cartao.id in pagas:
+        if cartao.dia_vencimento_fatura is None:
             continue
         dias = _dias_ate(cartao.dia_vencimento_fatura, hoje)
         if dias is not None:

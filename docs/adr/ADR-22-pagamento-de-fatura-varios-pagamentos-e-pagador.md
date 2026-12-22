@@ -1,6 +1,6 @@
 # ADR-22 — Pagamento de fatura: vários pagamentos por mês, valor editável, quem pagou, e situação calculada
 
-**Status:** proposto
+**Status:** implementado (Fase 16b do PLANO-BACKEND).
 
 **Revisa:** a parte de "situação mensal" e "pagar/desfazer" do `ADR-0003`. O
 resto dele continua valendo: vencimento como campo do cartão, fatura nunca
@@ -150,6 +150,37 @@ continuam existindo como lançamentos comuns e seguem contando.
   do mês dá `422`; dois pagamentos simultâneos não passam do valor em aberto;
   apagar o lançamento do pagamento volta a situação; alerta some quando o
   valor zera, e volta se aparecer compra nova.
+
+### O que a implementação decidiu diferente do texto acima
+
+O ADR deixou alguns pontos em aberto ou os resolveu de um jeito que a
+implementação, ao testar, trocou. Registrados aqui para quem ler o ADR e o
+código não achar que um dos dois está errado.
+
+- **A trava é um `UPDATE` que não muda nada, e não `SELECT … FOR UPDATE`.** O
+  ADR permitia "outro meio equivalente". O `FOR UPDATE` é ignorado pelo SQLite
+  dos testes, e um teste de pagamentos simultâneos que passa sem a trava não
+  prova nada. O `UPDATE` toma o bloqueio de escrita da linha no Postgres e a
+  transação de escrita no SQLite, então o teste falha de verdade quando a trava
+  sai. Verificado por mutação. **O Postgres em si só se confirma em produção**:
+  não há Postgres nos testes nem na CI.
+- **`origem` assume `conta` quando omitida.** O ADR a listava como obrigatória.
+  Com o padrão, o corpo mais antigo possível, `{conta_pagamento_id}`, e a
+  chamada sem corpo continuam funcionando.
+- **Campos que contradizem a origem são recusados com `422`.**
+  `terceiro` com `conta_pagamento_id`, e `conta` com `pagador`. O ADR não
+  dizia. Ignorar o campo deixaria a pessoa achar que a conta dela foi
+  debitada quando nenhuma perdeu saldo.
+- **`desfazer` responde `410`**, e não `204`. A rota dependia de a fatura
+  guardar um pagamento por mês; com vários, ela não teria o que desfazer, e um
+  `204` sem efeito diria "feito" com o dinheiro ainda descontado.
+- **`total_comprometido` passa a subtrair a entrada futura no cartão**, além da
+  transferência e do estorno. É a terceira vez que a lista de tipos que mexem no
+  saldo de um cartão precisou crescer; está documentada na função para a
+  próxima.
+- **O `lancamento_id` saiu de vez**, sem período de convivência. Mantê-lo não
+  salvaria o front antigo: o que quebra nele é o valor de `situacao`
+  (`"pago"` virou `"paga"`/`"parcial"`), e o `pagar` com o corpo novo.
 
 ## Alternativas consideradas
 

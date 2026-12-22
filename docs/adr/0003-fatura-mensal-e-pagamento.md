@@ -1,6 +1,9 @@
 # ADR-0003 — Fatura do cartão como entidade mensal, no molde de `GastoFixoMensal`
 
-**Status:** implementado
+**Status:** implementado — **parcialmente revisto pelo `ADR-22`**: a situação mensal
+(`FaturaMensal`) e o `pagar`/`desfazer` idempotentes foram trocados por situação
+calculada e vários pagamentos por mês. Vencimento como campo do cartão, fatura
+nunca guardada como número e sem fechamento continuam valendo.
 
 ## Contexto
 

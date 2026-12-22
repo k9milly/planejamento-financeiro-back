@@ -36,7 +36,15 @@ from sqlalchemy.orm import sessionmaker
 from app.database import get_db
 from app.espaco import modelos_protegidos
 from app.main import app
-from app.models import Espaco, MembroEspaco, PapelMembro, Usuario
+from app.models import (
+    Ano,
+    Espaco,
+    FaturaMensal,
+    MembroEspaco,
+    PapelMembro,
+    SituacaoGastoFixo,
+    Usuario,
+)
 from app.security import gerar_hash
 from tests.conftest import criar_usuario_com_espaco
 
@@ -201,8 +209,11 @@ def _povoar(sessao, marca: str, valor_marcado: str) -> dict:
     assert compra.status_code == 201, compra.text
     criados["compra_id"] = compra.json()["id"]
 
-    # `faturas_mensais`: criada ao pagar a fatura do cartão. A conta de
-    # pagamento é obrigatória quando o cartão não tem uma padrão.
+    # Um pagamento de fatura. Desde o ADR-22 ele **não** grava mais em
+    # `faturas_mensais` — a situação é calculada —, mas continua sendo o que
+    # `FaturaOut.pagamentos` lista, e vale conferir que essa lista também não
+    # vaza de um espaço para o outro. A conta de pagamento é obrigatória
+    # quando o cartão não tem uma padrão.
     paga = sessao.post(
         f"/anos/{ANO}/cartoes/{cartao['id']}/fatura/3/pagar",
         json={"conta_pagamento_id": conta["id"]},
@@ -237,6 +248,35 @@ def dois_espacos(cliente_sem_login, sessao_teste):
 
     ids_a = _povoar(sessao_a, "SEGREDO-A", "111.11")
     ids_b = _povoar(sessao_b, "SEGREDO-B", "777.77")
+
+    # `faturas_mensais` só existe, agora, como dado antigo: a API parou de
+    # gravá-la no ADR-22, mas produção tem linhas dela, e a tabela continua
+    # protegida pelo espaço. Por isso é semeada direto, como se fosse legado.
+    # Sem isto, os dois testes que varrem toda tabela protegida recusam passar
+    # ("veio vazia — o teste não prova nada"), que é exatamente o que devem
+    # fazer: uma tabela sem linha é uma tabela sem prova de isolamento.
+    db = sessao_teste()
+    try:
+        for ids, nome_do_espaco in ((ids_a, "Espaço A"), (ids_b, "Espaço B")):
+            espaco_id = db.query(Espaco).filter(Espaco.nome == nome_do_espaco).one().id
+            ano_id = (
+                db.query(Ano)
+                .filter(Ano.espaco_id == espaco_id, Ano.ano == ANO)
+                .one()
+                .id
+            )
+            db.add(
+                FaturaMensal(
+                    cartao_id=ids["cartao_id"],
+                    ano_id=ano_id,
+                    mes=3,
+                    situacao=SituacaoGastoFixo.PAGO,
+                    espaco_id=espaco_id,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
 
     return {
         "a": sessao_a,
