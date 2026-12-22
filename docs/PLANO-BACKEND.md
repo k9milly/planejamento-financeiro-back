@@ -989,11 +989,40 @@ Conferir em produção, só lendo, que a situação calculada de cada mês já p
 bate com o que a `FaturaMensal` diz, antes de parar de usá-la. Onde não bater,
 mostrar à Kamilly.
 
+## Fase 17 — Dia de fechamento do cartão (ADR-23, proposto em 22/12/2026)
+
+**Leia antes:** ADR-23, e o trecho "O que fica fora do escopo" do ADR-0003.
+
+Hoje a fatura é "tudo que está em aberto até o fim do mês", e por isso um
+cartão usado todo mês quase nunca aparece como `paga`: as compras feitas
+depois do fechamento entram no mesmo número. A conferência de produção de
+22/12 mostrou os seis meses já pagos como `parcial`.
+
+- **Migração:** `contas.dia_fechamento_fatura`, nullable, `CHECK` de 1 a 31.
+  Backup antes. Nenhum dado é preenchido.
+- **`services/fatura.py`:** funções puras `data_de_fechamento`,
+  `data_de_vencimento` e `fatura_da_compra`.
+- **`routers/faturas.py`:** `valor_em_aberto` = dívida do cartão no fim do mês
+  menos `a_faturar` (compras e estornos depois do fechamento, somados por data
+  em qualquer ano). `FaturaOut` ganha `dia_fechamento`, `data_fechamento`,
+  `data_vencimento`, `fechada` e `a_faturar`.
+- **`schemas.py` / `routers/contas.py`:** o campo novo em `ContaIn`, `ContaOut`
+  e na edição, só para cartão.
+- **`routers/alertas.py`:** só avisa fatura fechada, ou de cartão sem
+  fechamento.
+- **Conferência de produção, só de leitura**, no molde de
+  `scripts/conferir_situacao_fatura.py`. Nada é alterado.
+
+Mudança **aditiva** no contrato: o front no ar continua funcionando, e o deploy
+do back pode ir sozinho (diferente da 16b). Exportar o `openapi.json` de novo.
+
+**Antes de começar:** confirmar com a Kamilly o dia de fechamento e o de
+vencimento reais do Mercado Pago e do Nubank, para a conferência de produção.
+
 ## Fora desta rodada (registrado, não tarefa)
 
-- **Dia de fechamento do cartão.** Sem ele, uma compra feita depois do
-  fechamento cai na fatura do mês errado em relação ao banco. Vale um ADR
-  próprio quando for pedido, como o ADR-0003 já previa.
+- **Ler o fechamento da fatura em PDF** (ADR-12) e sugerir o
+  `dia_fechamento_fatura` ao cartão. Ver "Não incluído" no ADR-23.
 - **Estorno vinculado à compra original** (abater no mês da compra, não no
   do estorno). Ver alternativas do ADR-21.
 - **Pagar mais que o em aberto**, gerando crédito de propósito. Ver ADR-22.
