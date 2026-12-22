@@ -989,6 +989,551 @@ Conferir em produção, só lendo, que a situação calculada de cada mês já p
 bate com o que a `FaturaMensal` diz, antes de parar de usá-la. Onde não bater,
 mostrar à Kamilly.
 
+## Fase 17 — Dia de fechamento do cartão, com histórico dos dias (ADR-23, proposto em 22/12/2026)
+
+**Leia antes:** ADR-23, e o trecho "O que fica fora do escopo" do ADR-0003.
+
+Hoje a fatura é "tudo que está em aberto até o fim do mês", e por isso um
+cartão usado todo mês quase nunca aparece como `paga`: as compras feitas
+depois do fechamento entram no mesmo número. A conferência de produção de
+22/12 mostrou os seis meses já pagos como `parcial`.
+
+Os dias de fechamento e de vencimento passam a ter **histórico por fatura**
+(tabela `ciclos_fatura`), para a Kamilly poder mudá-los quando o banco mudar
+sem reescrever as faturas antigas.
+
+### 17a — O histórico de dias (nenhum cálculo muda)
+
+- **Migração:** `ciclos_fatura`, `UNIQUE (conta_id, vigente_desde)`, uma linha-base
+  por cartão existente com o vencimento atual. Backup antes.
+- `ComEspaco` (ADR-15): a fixture `dois_espacos` precisa semear a tabela.
+- `services/ciclos.py` com `ciclo_vigente`.
+- `PATCH /contas/{id}` com `vigente_desde` e `dia_fechamento_fatura`;
+  `GET` e `DELETE /contas/{id}/ciclos-fatura`. Sem `vigente_desde`, num cartão
+  de uma linha, o `PATCH` faz o que sempre fez.
+- Fatura, alertas e `ContaOut` leem o histórico. Todos os testes atuais passam
+  sem mudar.
+
+### 17b — O fechamento muda a fatura
+
+- `services/fatura.py`: `data_de_fechamento`, `data_de_vencimento`,
+  `fatura_da_compra`.
+- `valor_em_aberto` = dívida do cartão no fim do mês menos `a_faturar`.
+  `FaturaOut` ganha `dia_fechamento`, `data_fechamento`, `data_vencimento`,
+  `fechada` e `a_faturar`.
+- `routers/alertas.py`: só avisa fatura fechada, ou de cartão sem fechamento.
+- **Conferência de produção, só de leitura**, no molde de
+  `scripts/conferir_situacao_fatura.py`. Nada é alterado.
+
+Mudança **aditiva** no contrato: o front no ar continua funcionando, e o deploy
+do back pode ir sozinho (diferente da 16b). Exportar o `openapi.json` de novo.
+
+**Antes de começar a 17b:** confirmar os dias de Mercado Pago (fecha dia 2;
+falta o vencimento) e Nubank.
+
+## Fora desta rodada (decisões já registradas nas Partes 1 e 2, não tarefas)
+
+- ~~Nenhum endpoint de orçamento/meta por categoria~~ — **revertido pelo
+  ADR-11 na Fase 8 acima.** O limite por categoria virou
+  `Categoria.limite_mensal`, real e editável. Meta de poupança (`goals`) já
+  tinha virado real na Fase 4.
+- Alertas de progresso de meta de poupança ou de saldo baixo — fora de
+  escopo por enquanto (ADR-06); só entram se virarem uma decisão de produto
+  explícita depois.
+- Nenhuma mudança em `CORSMiddleware` além da lista de origens (Fase 2) —
+  `allow_credentials=True` fica como está, ver nota no ADR-03.
+
+---
+
+## Fase 9 — Metas de poupança viram lista, vínculo com wishlist (ADR-13)
+
+**O quê:** ler o `ADR-13` inteiro antes de codificar — reverte a parte do
+ADR-06 que limitava a uma meta ativa por tipo. Contrato completo na seção
+17 da spec (`docs/specs/especificacao-tecnica-funcional.md`).
+
+- Migração: `metas_poupanca.nome` (`String(60)`, nullable) e
+  `metas_poupanca.wishlist_item_id` (FK `wishlist.id`, `ON DELETE SET NULL`,
+  nullable, indexado). Aditiva, nenhum dado existente muda de
+  comportamento.
+- `routers/metas_poupanca.py::criar()` para de aposentar metas do mesmo
+  tipo — remover só esse trecho, o resto da função continua igual.
+- `routers/metas_poupanca.py::ativas()` passa de `.first()` pra `.all()`
+  na busca de metas ativas de cada tipo, e o `MetasAtivasOut` muda de
+  `{mensal, prazo}` (nuláveis) pra `{mensais: [...], prazos: [...]}`
+  (listas). `_progresso_mensal`/`_progresso_prazo`/`_caixinhas_da_meta`
+  não mudam — continuam operando sobre uma `MetaPoupanca` por chamada, só
+  passam a ser chamadas em loop.
+- `MetaPoupancaCriar`/`MetaPoupancaAtualizar` (schemas.py) ganham
+  `nome?: str` e `wishlist_item_id?: int`. Validar que o item existe
+  quando informado (mesmo padrão de `_validar_conta` em outros routers) —
+  `422` se não existir.
+
+**Critério de aceite:** criar duas metas `prazo` seguidas não desativa a
+primeira (comportamento antigo do ADR-06 não deve mais acontecer). Criar
+uma meta com `wishlist_item_id` de um item que não existe devolve `422`.
+Apagar um item da wishlist que tem meta vinculada não apaga a meta — só
+zera `wishlist_item_id` dela (`SET NULL`).
+
+**Testes a ajustar:** `test_perfil_metas_alertas.py` — os que hoje
+verificam "criar meta do mesmo tipo aposenta a anterior" mudam de
+expectativa (as duas continuam ativas). Testes novos: `wishlist_item_id`
+(criar com vínculo válido, `422` com item inexistente, `SET NULL` ao
+apagar o item), e `GET /metas-poupanca/ativas` devolvendo várias metas do
+mesmo tipo.
+
+**Feito em 25/09/2026.** Saiu como o ADR-13 pede. Três observações:
+
+- **`_progresso_mensal` e `_progresso_prazo` deixaram de aceitar `None`.** O
+  `| None` delas era a forma de dizer "não existe meta deste tipo", e isso
+  virou lista vazia — manter o parâmetro opcional seria carregar um caso que
+  não existe mais.
+- **A ordem de cópia para o Postgres mudou.** `ItemWishlist` subiu para antes
+  de `MetaPoupanca`, porque a meta passou a apontar para o desejo. O
+  `test_copia.py` pegou isso sozinho, pela quarta vez desde que existe.
+- **`MetaPoupancaAtualizar` não existe, e não foi criado** — ver a pendência
+  no fim desta seção.
+
+**Um achado que vale além desta fase:** o `SET NULL` do vínculo não funcionava
+nos testes, e não por causa do ADR — **o SQLite ignora chave estrangeira se
+ninguém pedir**. `PRAGMA foreign_keys` nasce desligado, então `SET NULL`,
+`CASCADE` e `RESTRICT` nunca foram exercidos aqui, enquanto valem integralmente
+no Postgres de produção. É a pior forma de divergência: a suíte passa e o
+comportamento real é outro.
+
+`app/database.py` agora liga o pragma em toda conexão SQLite, registrando no
+`Engine` genérico — os testes criam a própria engine, e prendê-lo só na da
+aplicação deixaria o buraco aberto justamente onde ele importa. Nenhum teste
+existente quebrou com as chaves ligadas, o que é uma boa notícia: as regras já
+estavam certas, só não eram verificadas.
+
+**Pendência de contrato, não resolvida de propósito:** o ADR-13 cita
+`MetaPoupancaAtualizar` nas Consequências, mas **não existe `PATCH
+/metas-poupanca/{id}`** neste backend — nunca existiu, e a seção 17 da spec não
+o descreve. Implementei só o que a spec descreve. Vale decidir: sem PATCH, o
+`nome` e o `wishlist_item_id` só podem ser definidos na criação, e corrigir
+qualquer um dos dois exige desativar a meta e criar outra — perdendo o
+histórico. É a mesma armadilha que o `saldo_inicial` das caixinhas criou (ver
+ADR-10), e que precisou ser desfeita depois.
+
+## Fase 10 — Parcelamento no cartão de crédito (ADR-14)
+
+**O quê:** ler o `ADR-14` inteiro antes de codificar, principalmente a
+tabela dos três modos de cálculo de juros (sem juros / valor da parcela
+digitado / taxa % calculada) — não são intercambiáveis, e a fórmula do
+modo percentual (juros simples) está justificada lá, não reinventar outra.
+Contrato completo na seção 18 da spec.
+
+- Migração: tabela `compras_parceladas` nova (ver modelo completo no
+  ADR-14) + `lancamentos.compra_parcelada_id` (FK, `ON DELETE CASCADE`,
+  nullable, indexado) + `lancamentos.numero_parcela` (Integer, nullable).
+- Endpoint novo `POST /anos/{ano}/compras-parceladas`: valida que
+  `conta_id` é `cartao_credito` (reaproveitar a validação já usada em
+  `lancamentos.py`/`gastos_fixos.py`), calcula `valor_parcela`/`valor_total`
+  conforme o modo, cria os anos que faltarem para as parcelas futuras
+  (mesmo formato de `POST /anos`, sem saldos iniciais — `422` se algum ano
+  de destino já existir arquivado), e gera N `Lancamento` — um por mês, a
+  partir de `data_primeira_parcela`, com o mesmo tratamento de "dia
+  inexistente no mês" que `gastos_fixos.py::pagar()` já usa
+  (`calendar.monthrange`).
+- Endpoint novo `DELETE /anos/{ano}/compras-parceladas/{id}`: apaga o
+  grupo; o `CASCADE` remove as parcelas que ainda existirem como
+  lançamento, em qualquer ano.
+- Nenhuma mudança em `services/calculos.py` — cada parcela é um
+  `Lancamento` comum do ponto de vista do cálculo de saldo/fatura.
+
+**Critério de aceite:** parcelar R$100 em 3x sem juros gera R$33,33 +
+R$33,33 + R$33,34 (a diferença de arredondamento cai na última parcela).
+Parcelar com juros por taxa % bate com a fórmula de juros simples do ADR;
+parcelar com juros por valor de parcela não faz nenhum cálculo financeiro,
+só multiplica. Parcelar 12x a partir de novembro/2026 cria o ano 2027
+sozinho, se ainda não existir. Apagar o grupo remove as parcelas ainda
+não editadas manualmente (idem: parcelas editadas continuam sendo
+apagadas junto, `ON DELETE CASCADE` não distingue).
+
+**Testes a criar:** os três modos de cálculo (incluindo arredondamento),
+criação automática de ano faltante, `422` em ano de destino arquivado,
+`422` em conta que não é cartão, `CASCADE` ao apagar o grupo, e que editar
+uma parcela isolada via `PATCH /anos/{ano}/lancamentos/{id}` continua
+funcionando sem regra nova.
+
+---
+
+## Fase 11 — Espaços financeiros compartilhados e isolamento de dados (ADR-15)
+
+**Por que primeiro, antes de qualquer outra coisa desta leva:** as Fases
+12 e 13 (cadastro aberto, convites, limite de tentativas) dependem de
+"espaço" já existir como conceito — cadastro cria um espaço, convite
+vincula a um. Ler o `ADR-15` inteiro antes de codificar; é a mudança mais
+arriscada do projeto até aqui (acertar errado vaza dado financeiro de uma
+família pra outra), então vale reler duas vezes antes de migrar.
+
+**O quê:**
+
+- Tabelas novas `espacos` e `membros_espaco` (modelo completo no ADR-15).
+- Coluna `espaco_id` em **todas** as catorze tabelas de dado financeiro —
+  sim, até as que já têm `ano_id` (o ADR explica por que não confiar só na
+  cadeia transitiva via `Ano`).
+- Migração de backfill: cria um espaço único, vincula o usuário existente
+  como dono, preenche `espaco_id` de toda linha existente com esse id.
+- `app/espaco.py` novo: o `contextvar` + os dois eventos do SQLAlchemy
+  (`do_orm_execute` pro filtro automático de leitura, `before_flush` pro
+  carimbo automático em linha nova) — é o coração do ADR, não uma
+  escolha de implementação qualquer; ler a seção "Por que no nível da
+  sessão, não em cada router" antes de propor outra abordagem.
+- `deps.py::usuario_atual` passa a fixar o `contextvar` a partir de
+  `usuario.espaco_atual_id`.
+- Endpoints novos: `PATCH /auth/espaco-atual`, `GET`/`PATCH /espacos/{id}`,
+  `GET`/`DELETE /espacos/{id}/membros/{usuario_id}`,
+  `GET /espacos/{id}/exportar`, `DELETE /auth/eu` (os três casos do ADR:
+  dono solo apaga tudo, dono com outros membros é bloqueado, membro só
+  sai).
+- `GET /auth/eu` ganha `espaco_atual_id` e `espacos: EspacoOut[]`.
+
+**Critério de aceite — o que importa mais que qualquer outra coisa nesta
+fase:** criar dois espaços, cada um com um "Ano 2026" e uma "Categoria
+Alimentação" (ids diferentes, nomes iguais, de propósito), logar como
+membro de cada um e confirmar que **nenhum** endpoint de leitura do
+sistema deixa vazar uma linha de um espaço pro outro. Isso precisa ser um
+teste automatizado cobrindo todo router, não uma checagem manual.
+
+**Script administrativo:** `scripts/criar_usuario.py` roda fora de
+contexto de requisição (sem `contextvar` fixado) — precisa criar o espaço
+do usuário novo manualmente, replicando a mesma lógica do cadastro (Fase
+12) nessa escala menor.
+
+**Feito em 11/10/2026.** Saiu como o ADR-15 pede no resultado, e **diferente
+em dois pontos do mecanismo** — os dois descobertos por teste, não por
+leitura:
+
+- **O espaço ativo mora na sessão do banco, não num `ContextVar`.** O ADR
+  propunha `contextvars.ContextVar`, e isso não funciona com o FastAPI: ele
+  roda dependência e endpoint síncronos em chamadas separadas de
+  `anyio.to_thread.run_sync`, cada uma com uma **cópia** do contexto, então o
+  `set()` feito em `usuario_atual` não chega ao endpoint. O sintoma era
+  `NOT NULL constraint failed: contas.espaco_id` em todo `POST`. A `Session` é
+  um objeto só, criado por requisição e entregue aos dois, então o espaço
+  ficou em `db.info` — ver a explicação inteira em `app/espaco.py`.
+- **Usuário autenticado sem espaço não pode cair no "sem filtro".** O ADR
+  manda não filtrar quando não há espaço, o que está certo para script e
+  teste e errado para quem está logado e ainda não escolheu: seria o único
+  estado do sistema em que ver tudo é o padrão. Existe um sentinela
+  (`SEM_ESPACO = -1`) que não casa com linha nenhuma. Falha fechado.
+
+**Cinco restrições de unicidade globais, que o ADR não menciona, tornavam o
+próprio critério de aceite dele impossível.** `anos.ano`, `contas.nome`,
+`categorias.nome` e `regras_categorizacao.padrao` eram únicos no sistema
+inteiro — dois espaços não conseguiriam ter "2026", "Nubank" ou "Alimentação"
+cada um, que é literalmente o que o teste de aceite manda criar. Pior:
+`cores_forma_pagamento` tinha a **forma de pagamento como chave primária**,
+então o primeiro espaço a escolher uma cor de crédito impediria todos os
+outros. As cinco viraram unicidade por espaço, e a última virou chave
+composta.
+
+**A lista de modelos protegidos não é escrita à mão.** O ADR trazia uma tupla
+`MODELOS_COM_ESPACO`. Virou descoberta por herança (`modelos_protegidos()`
+percorre quem herda do mixin `ComEspaco`), porque uma lista é algo que alguém
+precisa lembrar de atualizar na décima quinta tabela — e esquecer significa
+uma tabela sem isolamento, exatamente a falha silenciosa que o módulo existe
+para fechar. A exportação usa a mesma descoberta, então tabela nova entra no
+arquivo exportado sozinha.
+
+**Um achado que vale além desta fase: a varredura de rotas não prova que o
+filtro existe.** O teste de mutação desligou o filtro de leitura só para
+`lancamentos` e **toda a varredura de endpoints continuou verde** — porque as
+rotas de lançamento pedem `/anos/2026/...` e o lançamento alheio fica de fora
+por pertencer ao `Ano` do outro espaço, não porque o filtro funcionou. É a
+proteção transitiva que o ADR decidiu não confiar, dando cobertura a si mesma.
+Quem pega a falha é `TestFiltroDaSessao`, que consulta as catorze tabelas
+direto. **Lição para as próximas fases: teste por rota mede o sistema de hoje;
+só teste no nível do mecanismo mede o mecanismo.**
+
+**Um bug real encontrado pelo teste, em código que já estava em produção:**
+`PUT /preferencias/cores-forma-pagamento/{forma}` usava
+`db.get(CorFormaPagamento, forma)`, e com a chave primária composta isso
+levanta `InvalidRequestError` — a rota responderia `500`. Virou consulta
+filtrada.
+
+**Conferido sobre `db.get`:** metade dos routers lê por chave primária, e
+`db.get` é a única leitura que poderia atalhar o filtro (responde do mapa de
+identidade sem ir ao banco). Confirmado em teste que ele **é** filtrado quando
+a sessão tem espaço fixado antes da primeira leitura — que é o que
+`usuario_atual` garante. O único lugar onde o espaço muda no meio da sessão é
+`GET /espacos/{id}/exportar`, e lá só há `query().all()`, que sempre vai ao
+banco.
+
+**Corrigido em 13/10/2026, achado pelo frontend:** `DELETE /auth/eu`
+respondia `500` sempre que o espaço tinha uma conta com lançamentos. `espaco_id`
+é `CASCADE` em toda tabela, então apagar o espaço manda o banco apagar `contas`
+— e `lancamentos.conta_id` é `RESTRICT`, de propósito, porque apagar conta com
+lançamento é um engano que o sistema deve recusar. `gastos_fixos`, `caixinhas` e
+`compras_parceladas` são iguais. As duas regras estão certas separadas e se
+contradizem juntas; quem resolve é `apagar_espaco()`, que apaga filho antes de
+pai usando a ordem topológica de `Base.metadata.sorted_tables`.
+
+**E este é o segundo caso, na mesma fase, de suíte verde por sorte** — vale mais
+que o defeito em si. O teste equivalente existia e passava, porque o SQLite
+dispara os cascatas na ordem em que as chaves estrangeiras foram declaradas, e
+`create_all` (que os testes usam) declara numa ordem em que funciona, enquanto a
+migração declara em outra em que não. O primeiro caso foi a varredura de rotas
+protegida pela cadeia transitiva do `Ano`. Os dois têm a mesma forma: **o teste
+media o arranjo, não o mecanismo.**
+
+O par de lições virou prática: há agora um teste que sobe o banco **pelas
+migrações**, e não por `create_all`, para o caminho de exclusão —
+`TestExclusaoEmBancoMigrado` — com o contrapeso que confirma que o cascata cru
+realmente falha ali, para a proteção não virar enfeite.
+
+**Conferido em produção:** no **Postgres o cascata cru funciona** — a ordem em
+que ele resolve as ações de chave estrangeira é favorável. Então produção nunca
+esteve quebrada por isso; só o SQLite, que é onde o frontend testa. Conferido
+com um espaço descartável, dentro de uma transação desfeita, sem tocar em dado
+real. Depois da correção a ordem é nossa nos dois dialetos, e deixa de depender
+de sorte em qualquer um.
+
+**Lacuna de contrato, registrada e não inventada:** a especificação diz que
+remover membro é "só dono", então **não existe "sair do espaço"** por
+iniciativa do membro. Está no `CONTRATO-API.md`.
+
+**Divergência de contrato a resolver com ela:** a seção 20 declara
+`espaco_atual_id: number`, e ele é `number | null` de verdade — fica nulo
+quando a pessoa é removida do espaço que estava vendo. Importa porque, nesse
+estado, toda listagem volta vazia: a tela precisa diferenciar "escolha um
+espaço" de "não tem nada cadastrado".
+
+**Migração:** `d7f3a0c21e58`. O espaço inicial é criado **sempre**, e não só
+quando existe usuário — a primeira versão falhava com
+`NOT NULL constraint failed: _alembic_tmp_contas.espaco_id` porque a migração
+inicial do projeto semeia duas contas, então nem um banco recém-migrado está
+vazio. `upgrade` e `downgrade` conferidos nos dois dialetos.
+
+## Fase 12 — Cadastro aberto, convite para espaço e recuperação de senha (ADR-16)
+
+**Depende da Fase 11 e da Fase 13 em produção ao mesmo tempo** — nenhuma
+das duas sozinha é segura: cadastro aberto sem limite de tentativas é
+convite a abuso.
+
+**O quê:**
+
+- Tabela `tokens_acao` (verificação de e-mail e redefinição de senha,
+  reaproveitando a mesma estrutura — ver ADR-16) e `convites_espaco`.
+- `usuarios.email_verificado` (boolean, default `false`).
+- `POST /auth/cadastro`, `POST /auth/esqueci-senha`,
+  `POST /auth/redefinir-senha`, `POST /auth/reenviar-verificacao`.
+- `POST /espacos/{id}/convites`, `GET /convites/{token}`,
+  `POST /convites/{token}/aceitar`.
+- `app/services/email.py` novo — `enviar_email()` loga o link em vez de
+  enviar de verdade, até a Kamilly configurar um provedor (Resend, SES,
+  etc.). Ver a seção "O envio de e-mail de verdade é a única parte que
+  fica pendente" no ADR — não é um TODO solto, é a forma pretendida de
+  entregar isto por agora.
+
+**Critério de aceite:** cadastro cria o `Usuario` + `Espaco` + `MembroEspaco`
+numa transação só; cadastro com e-mail de convite pendente entra no
+espaço convidado em vez de criar um novo (testar os dois caminhos);
+recuperação de senha nunca revela se o e-mail existe; link de qualquer um
+dos três fluxos aparece no log do servidor, legível, em desenvolvimento.
+
+## Fase 13 — Limite de tentativas em login, cadastro e recuperação (ADR-17)
+
+**O quê:** tabela `tentativas_acesso`, função `verificar_limite`/
+`registrar_tentativa` chamada no início de `login`, `cadastro` e
+`esqueci_senha`. Limite: 5 tentativas por e-mail normalizado **e** por IP
+em 15 minutos, `429` quando excedido, nunca revelando qual dos dois
+limites foi atingido.
+
+**Critério de aceite:** 6ª tentativa errada de login no mesmo e-mail
+dentro de 15 minutos responde `429`; esperar a janela passar libera de
+novo; IPs/e-mails diferentes não se bloqueiam entre si.
+
+**Importante:** sem esta fase em produção, não habilitar `/auth/cadastro`
+nem `/auth/esqueci-senha` publicamente — mesmo que o código da Fase 12
+esteja pronto, os dois endpoints públicos sem limite de tentativas são um
+risco novo que hoje não existe (login sozinho, sem cadastro aberto, tinha
+superfície de ataque menor).
+
+## Fase 14 — Open finance via Pluggy (ADR-18)
+
+**Estado:** passo 1 implementado (`POST /openfinance/connect-token`); o resto
+depende de credenciais de sandbox.
+
+**O quê, em cinco passos (o ADR-18 tem a tabela e o motivo de cada um):**
+
+1. `POST /openfinance/connect-token` — credenciais só em ambiente, `409` sem
+   espaço escolhido, `503` sem credencial, `502` quando a Pluggy falha.
+   **Feito.**
+2. Webhook público tratado como **aviso sem conteúdo**: confere o `itemId`
+   contra as nossas conexões, busca as transações na Pluggy com as nossas
+   credenciais e nunca grava nada do corpo recebido. Veio para antes das
+   tabelas porque o painel da Pluggy **exige** um endpoint não-localhost
+   registrado (`item/created`, `item/updated`, `transactions/created`,
+   `transactions/updated`, `transactions/deleted`) para a conta sair do
+   sandbox.
+3. Tabelas `conexoes_bancarias` e `ContaConectada`/`contas_conectadas` (ambas
+   com `ComEspaco`, logo já isoladas pelo ADR-15) + rotas de listar, apontar
+   para uma `Conta` nossa e desconectar.
+4. Transação da Pluggy vira `TransacaoExtrato` e entra na **prévia que já
+   existe** (ADR-08/ADR-12) — dedupe, sugestão de categoria e confirmação em
+   duas etapas de graça. Nada de gravação automática de `Lancamento`.
+5. Renovação de consentimento (widget em modo *update*) e aviso de expiração.
+
+**Critério de aceite:** POST forjado no webhook, com corpo contendo uma
+transação inventada, não cria lançamento nenhum (é o teste que importa);
+transação que chega pela Pluggy e pelo PDF do mesmo banco aparece uma vez só;
+desconectar cancela o item na Pluggy **antes** de apagar a nossa linha, e
+falhar na chamada deles não deixa a linha apagada.
+
+**Importante:** antes de começar a fase 2, confirmar com a Pluggy se a due
+diligence para liberar dados reais aceita CPF. O painel pede "informações da
+empresa e do representante legal"; se CNPJ for obrigatório, o dado real nunca
+sai do sandbox e as fases 2 a 5 não têm destino. É uma mensagem de
+WhatsApp que evita o trabalho inteiro.
+
+Confirmado isso, as fases seguintes são escritas contra o conector sandbox
+(`Pluggy Bank`), que devolve dado sintético com a estrutura de campos da
+produção — nunca de memória. O exemplo que motivou esta tarefa usava uma
+classe e um método que não existem no SDK oficial, e foi exatamente isso que
+custou o retrabalho da fase 1.
+
+---
+
+## Fase 15 — Filtros de lançamentos, total comprometido do cartão e parcela importada mês a mês (13/11/2026)
+
+**Leia antes:** seções 23, 24 e 26 da spec, e os ADRs 19 e 20. Esta fase
+**não** corrige o bug da fatura que precisava de três cliques. Ele é 100%
+frontend (a URL errada, ver seção 24), e o backend estava certo. Foi
+reproduzido em 13/11 com a suíte de testes deste repositório: compra de
+R$ 60 em 2x gera R$ 30 + R$ 30; `GET .../fatura/11` devolve R$ 30;
+`GET .../fatura?mes=11` (a URL do front) devolve `404`.
+
+**Três partes, independentes entre si (podem ser três PRs):**
+
+### 15a — Filtros no `GET /anos/{ano}/lancamentos` (seção 23)
+
+- Parâmetros novos: `forma_pagamento` (os quatro valores de `FormaPagamento`
+  mais `nao_informado`), `parcelado`, `valor_min`, `valor_max`.
+- `forma_pagamento` sempre restringe a `tipo = saida`. Com um `tipo`
+  diferente de `saida`, responde `422`. Sem essa restrição, `nao_informado`
+  traria toda entrada e transferência, porque todas têm o campo nulo.
+- `nao_informado` é `forma_pagamento IS NULL` (com `tipo = saida`), separado
+  de `debito`.
+- `parcelado=true` é `compra_parcelada_id IS NOT NULL OR numero_parcela IS NOT
+  NULL`.
+- `valor_min > valor_max` responde `422`.
+
+**Testes:** cada filtro sozinho; combinações; `nao_informado` não traz
+entrada nem transferência; `forma_pagamento` + `tipo=entrada` dá `422`;
+`parcelado` pega a parcela gerada pelo botão Parcelar **e** a importada da
+fatura (depois da 15c).
+
+### 15b — `total_comprometido` no `FaturaOut` (seção 24)
+
+- Fatura do mês **mais** as saídas no cartão com data depois do último dia do
+  mês, **em qualquer ano**, **menos** as transferências para o cartão no mesmo
+  intervalo.
+- Não usar `calcular_ano` nem o resumo para isso. Eles param em dezembro, e
+  uma compra em 12x feita em novembro tem parcelas no ano seguinte. É uma soma
+  direta sobre `Lancamento`, filtrada por cartão e data, e o filtro de espaço
+  do ADR-15 continua valendo automaticamente.
+
+**Testes:** compra de R$ 60 em 2x em novembro → fatura de novembro R$ 30,
+total comprometido R$ 60; compra em 12x feita em novembro → o total inclui
+as parcelas de 2027; depois de pagar novembro → fatura R$ 0, total R$ 30.
+
+### 15c — Parcela importada da fatura cai mês a mês (ADR-19)
+
+- Mover `_datas_das_parcelas` de `routers/compras_parceladas.py` para um
+  módulo de serviço (ex. `services/parcelas.py`), sem mudar o comportamento, e
+  usar nos dois lugares.
+- Em `services/pdf.py`, linha de fatura com `Parcela N de M`: data = data da
+  compra (com o ano já deduzido pela regra atual) + `N − 1` meses, e
+  `numero_parcela = N`.
+- **O identificador da linha continua usando a data impressa**, não a data
+  deslocada. Senão, reimportar a fatura de outubro, que já está em produção,
+  duplicaria tudo.
+- `test_parcela_de_meses_atras_nao_e_jogada_para_a_frente` muda de
+  expectativa: 26/07 "Parcela 3 de 4" → 26/09. O ano continua protegido por
+  `test_dezembro_numa_fatura_de_janeiro_volta_um_ano`.
+
+**Testes novos:** reimportar a mesma fatura não duplica; a parcela importada
+aparece como "parece o mesmo" quando a mesma compra já foi lançada pelo
+botão Parcelar; 31/01 "Parcela 2 de 3" → último dia de fevereiro; parcela que
+atravessa a virada de ano.
+
+**Dados de produção:** a fatura de outubro de 2026 já foi importada com a
+regra antiga. **Não corrigir sozinho.** Levantar quantos lançamentos têm
+"Parcela N de M" com `N > 1` e mostrar a lista à Kamilly. Se ela quiser,
+escrever um script de correção com `--simular`, no mesmo padrão de
+`scripts/importar_planilha.py`.
+
+### Também nesta fase
+
+- **Script para exportar o `openapi.json`** (ADR-20), por exemplo
+  `python -m scripts.exportar_openapi caminho/openapi.json`. O frontend guarda
+  uma cópia desse arquivo para o teste de contrato. Rodar de novo sempre que
+  um endpoint mudar, e avisar a Kamilly para levar o arquivo para o front.
+- **Status dos ADRs:** 13, 14 e 15 estão implementados no código e continuam
+  marcados como "proposto". Atualizar para "implementado", com a data.
+- **Conferência só de leitura:** no banco de produção, confirmar que existe
+  **uma** transferência de pagamento para a fatura que a Kamilly pagou com
+  três cliques. A idempotência garante isso e há teste, mas vale ver no dado
+  real.
+
+## Fase 16 — Estorno e pagamento de fatura reformulado (22/12/2026)
+
+**Leia antes:** ADR-21, ADR-22 e as seções 27 e 28 da spec. A seção 29
+(mensagens que não somem) é só frontend.
+
+### 16a — Estorno (ADR-21) — implementado
+
+- `TipoLancamento.ESTORNO = "estorno"`. Conferir se existe `CHECK` listando
+  os tipos e incluir o novo.
+- `services/calculos.py`: `saldo += valor` na conta do lançamento;
+  `saidas -= valor`; com categoria, `gastos_por_categoria[categoria] -=
+  valor`; `TotaisMes.estornos += valor`. `ResumoMesOut` ganha `estornos`.
+- `validar_conta_compativel`: estorno vale em conta corrente **e** em cartão.
+  `forma_pagamento`, `caixinha_id`, `destino` e `conta_destino_id` num
+  estorno dão `422`.
+- Leitor da fatura do Mercado Pago (`services/pdf.py`): linha com valor
+  negativo vira `ESTORNO` no cartão, e não entrada. Atualizar o trecho
+  "Limitação conhecida: estorno" do ADR-12.
+
+**Testes:** os listados no ADR-21. E mais um, que importa: um mês com uma
+compra de R$ 100 e um estorno de R$ 100 na mesma categoria fecha com saídas
+R$ 0 e categoria R$ 0, e `entradas` não muda.
+
+### 16b — Pagamento de fatura (ADR-22) — implementado
+
+- `FaturaOut`: `situacao` calculada (`pendente` / `parcial` / `paga` /
+  `sem_valor`), `pagamentos`, `total_pago_no_mes`. Sai `lancamento_id`, ou
+  fica por uma versão como o último pagamento, para o front antigo não
+  quebrar até ele subir. Combinar com a Kamilly.
+- Pagamento do mês = `TRANSFERENCIA` com destino no cartão **ou** `ENTRADA`
+  no cartão, com data dentro do mês. Estorno não é pagamento.
+- `pagar`: aceita `valor` (padrão: o em aberto; maior que zero e no máximo o
+  em aberto), `origem` (`conta` → transferência; `terceiro` → `ENTRADA` no
+  cartão), `conta_pagamento_id`, `pagador` e `data` (padrão: o vencimento; só
+  dentro do mês). Tira o "devolve o pagamento que já existe".
+- Dois pagamentos ao mesmo tempo não podem passar do valor em aberto: travar
+  a linha do cartão enquanto calcula e grava (`SELECT … FOR UPDATE` no
+  Postgres; no SQLite dos testes, conferir que o teste ainda prova algo).
+- `validar_conta_compativel`: `ENTRADA` passa a valer em cartão.
+- `routers/alertas.py`: alerta de fatura enquanto `valor_em_aberto > 0`, sem
+  olhar `FaturaMensal`.
+- `…/fatura/{mes}/desfazer`: marcar como obsoleta. Remover junto com a
+  `FaturaMensal`, numa migração separada, depois que o front subir.
+- Exportar de novo o `openapi.json` e avisar a Kamilly para levar ao front
+  (o teste de contrato dele vai acusar a mudança, e é para acusar mesmo).
+
+**Testes:** os listados no ADR-22. O principal reproduz o caso relatado:
+pagar no dia 10, comprar no dia 15, e a fatura volta para `parcial` com o
+botão de pagar disponível.
+
+**Dados de produção:** os pagamentos antigos já são transferências do
+corrente para o cartão, e passam a contar sozinhos pela regra nova.
+Conferir em produção, só lendo, que a situação calculada de cada mês já pago
+bate com o que a `FaturaMensal` diz, antes de parar de usá-la. Onde não bater,
+mostrar à Kamilly.
+
 ## Fase 17 — Dia de fechamento do cartão (ADR-23, proposto em 22/12/2026)
 
 **Leia antes:** ADR-23, e o trecho "O que fica fora do escopo" do ADR-0003.
