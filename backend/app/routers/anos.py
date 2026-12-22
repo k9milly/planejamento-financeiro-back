@@ -191,6 +191,7 @@ def resumo_do_ano(
                 nome_mes=MESES_PT[t.mes - 1],
                 entradas=t.entradas,
                 saidas=t.saidas,
+                estornos=t.estornos,
                 guardado_no_mes=t.guardado_no_mes,
                 saldo=t.saldo,
                 saldo_inicial=t.saldo_inicial,
@@ -204,10 +205,15 @@ def resumo_do_ano(
                     GastoCategoriaOut(
                         categoria=nome,
                         total=valor,
-                        # Percentual dentro do mês; com 0 gastos evitamos
-                        # divisão por zero.
+                        # Percentual dentro do mês. Só faz sentido com total
+                        # líquido **positivo**: com zero evitamos a divisão, e
+                        # com negativo (mais estorno que gasto, ADR-21) uma
+                        # categoria também negativa daria +100% — negativo
+                        # dividido por negativo —, o oposto do que aconteceu.
                         percentual=(
-                            float(valor / total_gastos * 100) if total_gastos else 0.0
+                            float(valor / total_gastos * 100)
+                            if total_gastos > 0
+                            else 0.0
                         ),
                     )
                     for nome, valor in t.gastos_por_categoria.items()
@@ -222,6 +228,7 @@ def resumo_do_ano(
         saldo_final=meses[-1].saldo,
         total_entradas=sum((t.entradas for t in meses), ZERO),
         total_saidas=sum((t.saidas for t in meses), ZERO),
+        total_estornos=sum((t.estornos for t in meses), ZERO),
         por_conta=por_conta(meses[-1].por_conta),
         por_cartao=por_conta(meses[-1].por_cartao),
         meses=resumos,

@@ -45,6 +45,13 @@ class TransacaoExtrato:
     # trazer a enumeração para cá só para marcar um caso inverteria essa
     # dependência. Quem traduz é o router.
     no_credito: bool = False
+    # Dinheiro que voltou de uma compra (ADR-21). `valor` continua positivo e
+    # `saida` fica `False`, mas o destino não é "entrada": o router o
+    # transforma em estorno, que abate dos gastos em vez de contar como receita.
+    #
+    # Só a fatura de cartão sabe dizer isto — numa conta, o banco não distingue
+    # um estorno de qualquer outro crédito, e a pessoa troca o tipo na prévia.
+    estorno: bool = False
 
 
 def para_decimal(bruto: str) -> Decimal | None:

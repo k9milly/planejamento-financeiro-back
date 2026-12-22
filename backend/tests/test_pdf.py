@@ -382,15 +382,100 @@ class TestIdentificadorDaFatura:
         assert len({t.fitid for t in ler_pdf(conteudo)}) == 2
 
 
-class TestLimitesConhecidosDaFatura:
-    def test_estorno_com_sinal_negativo_entra_como_entrada(self):
-        """Limite honesto: nenhuma fatura real da Kamilly tinha estorno ainda.
+def _fatura_com(*linhas: str) -> bytes:
+    return pdf(
+        [
+            "Emitida em: 09/10/2026",
+            "Detalhes de consumo",
+            "Data Movimentacoes Valor em R$",
+            *linhas,
+        ]
+    )
 
-        A regra é a mais barata que não inventa layout — se a linha trouxer
-        sinal negativo, a conta se inverte. Se o Mercado Pago marcar estorno
-        de outro jeito, este leitor vai tratar como compra, e isso está no
-        ADR-12 como limitação conhecida, não como defeito escondido.
+
+class TestEstornoNaFatura:
+    """Linha negativa da fatura vira estorno no cartão (ADR-21).
+
+    Era a limitação conhecida do ADR-12: a linha entrava como entrada, que
+    num cartão a regra do ADR-0002 nem aceita. Agora há um tipo onde cair.
+
+    **Nenhuma fatura real da Kamilly tinha estorno ainda.** O que está aqui é
+    a leitura das duas formas como o sinal pode vir, e só uma delas tem
+    evidência: a própria fatura escreve dinheiro negativo como `- R$ 17,40`,
+    no "ajuste por teto de juros" da primeira página.
+    """
+
+    def test_sinal_dentro_do_valor(self):
+        transacoes = ler_pdf(_fatura_com("10/09 LOJA QUALQUER R$ -120,00"))
+        assert [(t.estorno, t.saida) for t in transacoes] == [(True, False)]
+        assert transacoes[0].valor == Decimal("120.00")
+
+    def test_sinal_antes_do_rs_como_a_propria_fatura_escreve(self):
+        """O formato com evidência: `- R$ 120,00`.
+
+        Sem tratá-lo, um estorno impresso do jeito da própria fatura seria
+        lido como compra de R$ 120 — o erro oposto ao que o estorno corrige.
         """
+        transacoes = ler_pdf(_fatura_com("10/09 LOJA QUALQUER - R$ 120,00"))
+        assert [(t.estorno, t.saida) for t in transacoes] == [(True, False)]
+        assert transacoes[0].descricao == "LOJA QUALQUER"
+        assert transacoes[0].valor == Decimal("120.00")
+
+    def test_sinal_colado_ao_rs(self):
+        transacoes = ler_pdf(_fatura_com("10/09 LOJA QUALQUER -R$ 120,00"))
+        assert [(t.estorno, t.saida) for t in transacoes] == [(True, False)]
+
+    def test_compra_comum_continua_compra(self):
+        transacoes = ler_pdf(_fatura_com("08/09 LOJA QUALQUER R$ 120,00"))
+        assert [(t.estorno, t.saida) for t in transacoes] == [(False, True)]
+
+    def test_hifen_no_nome_do_lugar_nao_vira_estorno(self):
+        """Só conta o menos colado ao valor, não um hífen no meio da descrição."""
+        transacoes = ler_pdf(_fatura_com("08/09 POSTO SHELL - CENTRO R$ 120,00"))
+        assert [(t.estorno, t.saida) for t in transacoes] == [(False, True)]
+        assert transacoes[0].descricao == "POSTO SHELL - CENTRO"
+
+    def test_estorno_e_a_compra_dele_nao_colidem(self):
+        """Mesma descrição e mesma data, sinais opostos: duas linhas, não uma.
+
+        Sem o sinal na chave, o estorno seria descartado como duplicata da
+        compra e o dinheiro que voltou sumiria.
+        """
+        transacoes = ler_pdf(
+            _fatura_com(
+                "08/09 LOJA QUALQUER R$ 120,00",
+                "08/09 LOJA QUALQUER - R$ 120,00",
+            )
+        )
+        assert len(transacoes) == 2
+        assert len({t.fitid for t in transacoes}) == 2
+
+    def test_estorno_com_descricao_quebrada(self):
+        transacoes = ler_pdf(
+            _fatura_com(
+                "10/09 ESTABELECIMENTO COM NOME MUITO",
+                "COMPRIDO LTDA - R$ 120,00",
+            )
+        )
+        assert [(t.estorno, t.valor) for t in transacoes] == [
+            (True, Decimal("120.00"))
+        ]
+        assert transacoes[0].descricao == "ESTABELECIMENTO COM NOME MUITO COMPRIDO LTDA"
+
+    def test_o_resumo_da_primeira_pagina_continua_de_fora(self):
+        """O `- R$ 17,40` da primeira página não começa com data, não entra."""
+        transacoes = ler_pdf(
+            _fatura_com(
+                "- R$ 17,40 de ajuste por teto de juros",
+                "08/09 LOJA QUALQUER R$ 120,00",
+            )
+        )
+        assert [t.valor for t in transacoes] == [Decimal("120.00")]
+
+
+class TestLimitesConhecidosDaFatura:
+    def test_estorno_com_sinal_negativo_vira_estorno(self):
+        """Antes entrava como entrada; agora é o tipo próprio (ADR-21)."""
         conteudo = pdf(
             [
                 "Emitida em: 09/10/2026",
@@ -400,9 +485,10 @@ class TestLimitesConhecidosDaFatura:
                 "10/09 Estorno LOJA QUALQUER R$ -120,00",
             ]
         )
-        por_descricao = {t.descricao: t.saida for t in ler_pdf(conteudo)}
-        assert por_descricao["LOJA QUALQUER"] is True
-        assert por_descricao["Estorno LOJA QUALQUER"] is False
+        por_descricao = {t.descricao: t for t in ler_pdf(conteudo)}
+        assert por_descricao["LOJA QUALQUER"].saida is True
+        assert por_descricao["LOJA QUALQUER"].estorno is False
+        assert por_descricao["Estorno LOJA QUALQUER"].estorno is True
 
     def test_descricao_que_quebra_em_duas_linhas(self):
         conteudo = pdf(

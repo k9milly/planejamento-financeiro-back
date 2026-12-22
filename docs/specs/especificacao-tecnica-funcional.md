@@ -1799,6 +1799,193 @@ pelo botão Parcelar.
 
 ---
 
+## 27. Estorno (ADR-21)
+
+Ver `docs/adr/ADR-21-*.md`. Tipo novo de lançamento, `estorno`, que devolve
+dinheiro para uma conta corrente ou abate a fatura de um cartão, e que **abate
+dos gastos** em vez de contar como entrada.
+
+```ts
+type TipoLancamento =
+  | "entrada" | "saida" | "guardado" | "retirado" | "rendimento" | "perda"
+  | "transferencia" | "transferencia_caixinha"
+  | "estorno";   // novo
+
+// POST /anos/{ano}/lancamentos — estorno
+{
+  tipo: "estorno",
+  valor: "100.00",
+  data: "2026-12-22",
+  conta_id: 3,            // conta corrente OU cartão: é onde o estorno entra
+  categoria_id: 7,        // opcional na API; a tela pede
+  descricao: "Devolução da blusa",
+  // forma_pagamento, caixinha_id, destino, conta_destino_id: proibidos (422)
+}
+
+// ResumoMesOut ganha:
+interface ResumoMesOut {
+  // ...campos de hoje...
+  saidas: string;    // passa a ser LÍQUIDA: saídas menos estornos
+  estornos: string;  // novo: quanto foi estornado no mês
+}
+```
+
+- Estorno em conta corrente: o saldo dela sobe.
+- Estorno em cartão: a dívida cai, então a fatura do mês da data do estorno
+  abaixa. Não conta como pagamento da fatura (seção 28).
+- O gasto da categoria escolhida cai no mês da data do estorno. Pode ficar
+  negativo num mês sem outro gasto naquela categoria, e a tela mostra assim
+  mesmo.
+
+### Na tela
+
+- **Novo lançamento:** "Estorno" entra na lista de tipos. Escolhido:
+  - aparece **"Onde o estorno entra"**, com as contas correntes e os cartões
+    separados em dois grupos ("Contas" / "Cartões de crédito"). Escolher um
+    cartão mostra, logo abaixo, "Abate da fatura de {mês}";
+  - aparece **Categoria**, obrigatória na tela, com a explicação "o valor sai
+    do gasto desta categoria";
+  - não aparecem forma de pagamento, parcelamento nem caixinha.
+- **Lista de lançamentos:** estorno com cor e rótulo próprios, sem parecer
+  entrada.
+- **Dashboard:** onde mostra saídas, se `estornos > 0`, acrescenta "já
+  descontados R$ X de estornos".
+- **Importação:** "Estorno" entra nas opções de tipo da prévia. Na fatura do
+  Mercado Pago, linha negativa já chega como estorno no cartão.
+
+---
+
+## 28. Pagamento de fatura: botão sempre que houver valor, quem pagou, valor editável (ADR-22)
+
+Ver `docs/adr/ADR-22-*.md`, que tem o diagnóstico. Em resumo, "paga" era
+gravado uma vez por mês e podia contradizer o valor: pagou e comprou de novo,
+o botão sumia para sempre. Agora a situação é calculada do valor, e cada
+pagamento é um lançamento.
+
+```ts
+interface FaturaOut {
+  cartao_id: number;
+  ano: number;
+  mes: number;
+  valor_em_aberto: string;       // negativo = crédito a favor
+  total_comprometido: string;
+  total_pago_no_mes: string;     // novo
+  situacao: "pendente" | "parcial" | "paga" | "sem_valor";   // muda
+  pagamentos: LancamentoOut[];   // novo
+  dia_vencimento: number;
+  // lancamento_id: removido
+}
+
+// POST /anos/{ano}/cartoes/{cartao_id}/fatura/{mes}/pagar
+interface FaturaPagar {
+  valor?: string;                // omitido = tudo que está em aberto
+  origem: "conta" | "terceiro";
+  conta_pagamento_id?: number;   // origem "conta"
+  pagador?: string;              // origem "terceiro", opcional
+  data?: string;                 // omitido = dia do vencimento; precisa ser do mês da fatura
+}
+// 422: valor ≤ 0, valor maior que o em aberto, nada em aberto, data fora do mês.
+```
+
+- Origem `conta`: gera `TRANSFERENCIA` da conta corrente para o cartão. Não
+  mexe em entradas nem saídas.
+- Origem `terceiro`: gera `ENTRADA` na conta-cartão. Conta como entrada do
+  mês (decisão da Kamilly), e nenhuma conta dela perde saldo.
+- **Desfazer** um pagamento = `DELETE /anos/{ano}/lancamentos/{id}` com o id
+  que vem em `pagamentos`. A rota `…/fatura/{mes}/desfazer` fica obsoleta.
+
+### Na tela
+
+**Onde pagar.** Botão **"Pagar fatura"** nos dois lugares: no card do cartão
+no Dashboard (onde a Kamilly procurou e não achou) e na linha do cartão em
+Configurações → Contas. Aparece sempre que `valor_em_aberto > 0`, inclusive
+depois de um pagamento parcial ou de uma compra feita depois de pagar.
+
+**O que cada situação mostra:**
+
+| `situacao` | Texto |
+| --- | --- |
+| `pendente` | "R$ 300,00 · pendente · vence dia 10" |
+| `parcial` | "R$ 100,00 pagos · faltam R$ 200,00" |
+| `paga` | "paga" (e "crédito de R$ X" quando o valor em aberto é negativo) |
+| `sem_valor` | "nada a pagar" (ou "crédito de R$ X") |
+
+**Diálogo "Pagar fatura":**
+
+1. **Valor:** já preenchido com o total em aberto, e editável. Mostra
+   "Restam R$ Y depois deste pagamento" quando o valor é menor que o total.
+2. **Quem pagou?** Duas opções:
+   - "Uma conta minha": escolher a conta corrente, já vindo marcada a conta
+     padrão do cartão. O valor sai do saldo dela.
+   - "Outra pessoa (pix, transferência…)": campo opcional "Quem pagou?". O
+     diálogo avisa: "Entra como entrada do mês. Nenhuma conta sua perde
+     saldo."
+3. **Data:** escondida atrás de "mudar data", com o vencimento como padrão.
+   Só aceita datas do mês da fatura.
+4. "Confirmar pagamento", desabilitado enquanto a requisição anda, para não
+   gerar dois pagamentos com um toque duplo.
+
+**Pagamentos do mês:** embaixo do card ou da linha do cartão, uma lista
+curta ("10/12 · R$ 100,00 · Nubank", "15/12 · R$ 50,00 · pago por Ana"), cada
+item com **"Desfazer"** pedindo confirmação.
+
+**Celular:** a linha do cartão em Configurações hoje põe ícone, nome, valor,
+situação, botão de pagar, editar e excluir numa linha só. Abaixo de `sm`,
+quebra em duas linhas, como a wishlist já faz.
+
+---
+
+## 29. Mensagens que não somem: a pausa do tempo trava
+
+Correção da seção 25. A duração por tipo e a barra de tempo foram feitas
+(front, 21/12/2026), mas a Kamilly continua vendo mensagens que não somem. É
+o mesmo sintoma de setembro ("Desejo adicionado nunca desaparece"), cuja causa
+nunca foi achada: naquela rodada só ficaram explícitos a duração e o X.
+
+**A causa mais provável está no Sonner 2.0.7 (conferido no código dele), não
+na duração.** O tempo da mensagem pausa enquanto `expanded` (mouse por cima)
+ou `interacting` (dedo/mouse pressionado) forem verdadeiros. No celular, as
+duas coisas podem travar ligadas:
+
+1. **Mouse fantasma.** `expanded` liga com `onMouseEnter`/`onMouseMove` e só
+   desliga com `onMouseLeave`. No celular não há mouse: o navegador simula
+   eventos de mouse a partir dos toques, inclusive depois de a tela mudar sob
+   o último ponto tocado. Se a mensagem aparece onde o dedo tocou por último
+   (o "Salvar" de um diálogo, por exemplo), ela recebe um "mouse" que nunca
+   sai, e a pausa nunca desliga.
+2. **Toque cancelado.** `interacting` liga no `pointerdown` da lista e só
+   desliga no `pointerup`. Quando o navegador transforma o toque em rolagem,
+   ele dispara `pointercancel`, e não `pointerup`. O Sonner não escuta
+   `pointercancel`, e a barra do front, que espelha o Sonner, também não.
+
+**O que fazer, nesta ordem:**
+
+1. **Reproduzir antes de corrigir:** DevTools com emulação de toque, ou o
+   celular de verdade com depuração remota. Confirmar no DOM que a mensagem
+   parada tem `data-expanded="true"`, ou que o `pointercancel` aconteceu.
+   Escrever o teste que falha.
+2. **Conferir a publicação de 21/12:** a Kamilly não sabe dizer se vê a
+   barrinha. Confirmar que o build do Cloudflare daquele merge terminou e
+   está no ar.
+3. **Corrigir sem esperar o Sonner**, e ver no changelog se uma versão nova
+   já corrige:
+   - em aparelho sem mouse (`(hover: none)`), passar o dedo por cima **não**
+     pode pausar. Só segurar o dedo na mensagem pausa;
+   - `pointercancel` e `lostpointercapture` encerram a interação, igual ao
+     `pointerup`. Vale para o Sonner e para a barra
+     (`lib/toast-tempo.ts`), que precisam continuar concordando;
+   - jeitos possíveis: atualizar o Sonner, se resolver; interceptar os eventos
+     num elemento em volta do `Toaster`; ou, em último caso, um patch no
+     pacote (`patch-package`). A escolha é de quem implementa, desde que fique
+     documentada no código e com teste.
+4. **Rede de segurança no celular:** no aparelho sem mouse, a mensagem some no
+   máximo `duração` depois do último toque solto, aconteça o que acontecer.
+
+As durações continuam as escolhidas na seção 25 (2,5 s sucesso/informação,
+5 s erro/aviso). A Kamilly falou em "uns 3 segundos", e 2,5 s cabe nisso.
+
+---
+
 ## Resumo — todos os endpoints usados por esta integração
 
 | Método | Rota | Usado por |
@@ -1806,10 +1993,10 @@ pelo botão Parcelar.
 | `POST` | `/auth/login` | Login |
 | `GET` | `/auth/eu` | Verificação de sessão na abertura do app |
 | `GET` | `/anos/{ano}/resumo` | Dashboard, Tabela Dinâmica, Mês-detalhe, saldo/fatura por conta (seção 8), total guardado da Wishlist (seção 10) |
-| `GET`/`POST`/`PATCH`/`DELETE` | `/anos/{ano}/lancamentos` | Lançamentos, Mês-detalhe. O `GET` ganha os filtros `forma_pagamento`, `parcelado`, `valor_min` e `valor_max` (seção 23) |
+| `GET`/`POST`/`PATCH`/`DELETE` | `/anos/{ano}/lancamentos` | Lançamentos, Mês-detalhe. O `GET` ganha os filtros `forma_pagamento`, `parcelado`, `valor_min` e `valor_max` (seção 23). Tipo novo `estorno` (seção 27) |
 | `GET`/`POST`/`PATCH`/`DELETE` | `/categorias` | Configurações → Categorias, e alimenta o `<select>` de categoria em Lançamentos e Gastos Fixos |
 | `GET`/`POST`/`PATCH`/`DELETE` | `/contas` | Configurações → Contas, e alimenta o `<select>` de conta em Lançamentos e Gastos Fixos |
-| `GET {mes}`/`POST {mes}/pagar`/`POST {mes}/desfazer` | `/anos/{ano}/cartoes/{cartao_id}/fatura/{mes}` | Botão "Pagar fatura" em Configurações → Contas e card do cartão no Dashboard. O mês vai **no caminho**, não em `?mes=` (seção 24). `FaturaOut` ganha `total_comprometido` |
+| `GET {mes}`/`POST {mes}/pagar`/`POST {mes}/desfazer` | `/anos/{ano}/cartoes/{cartao_id}/fatura/{mes}` | Botão "Pagar fatura" em Configurações → Contas e card do cartão no Dashboard. O mês vai **no caminho**, não em `?mes=` (seção 24). `FaturaOut` ganha `total_comprometido`; depois `situacao` com quatro valores, `pagamentos` e `total_pago_no_mes`, e `pagar` aceita valor, origem e pagador (seção 28). `desfazer` fica obsoleto: desfazer é apagar o lançamento do pagamento |
 | `GET`/`POST`/`PATCH`/`DELETE`/`{gasto_id}/meses/{mes}/pagar`/`.../desfazer` | `/anos/{ano}/gastos-fixos` | Gastos Fixos, Calendário de Vencimentos |
 | `GET`/`POST`/`PATCH`/`DELETE`, `GET .../total` | `/anos/{ano}/wishlist` | Wishlist |
 | `PATCH` | `/auth/eu` | Perfil → nome, preferência de alerta por e-mail (seção 12, ADR-06) |

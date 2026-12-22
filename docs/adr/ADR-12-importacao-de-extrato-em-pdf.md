@@ -199,14 +199,39 @@ O backend **sugere e não impõe**: confirmar ignorando a sugestão continua
 recusado, e há teste para isso. É o que diz ao frontend que a sugestão precisa
 ser devolvida, e não só exibida.
 
-#### Limitação conhecida: estorno
+#### Estorno (revisto pelo `ADR-21`)
 
-Nenhuma das faturas reais tinha estorno. A regra implementada é a mais barata
-que não inventa layout: se a linha trouxer valor negativo, vira entrada. Se o
-Mercado Pago marcar estorno de outro jeito — uma seção separada, uma palavra
-em vez de sinal — o leitor vai tratá-lo como compra. Fica registrado como
-limitação conhecida, e não como defeito escondido, porque a alternativa seria
-escrever de memória o formato de uma linha que ninguém viu.
+Nenhuma das faturas reais tinha estorno, e isso continua verdade. A primeira
+regra era a mais barata que não inventa layout: valor negativo virava entrada.
+Numa conta-cartão isso esbarrava no `ADR-0002`, que não aceita entrada ali.
+
+Com o tipo `estorno` (ADR-21), a linha negativa da fatura passa a ser
+**estorno no cartão**: abate a fatura e abate dos gastos, sem contar como
+receita.
+
+O que mudou no leitor, e o que **não** mudou:
+
+- O sinal pode vir **antes** do `R$` (`- R$ 120,00`) ou dentro do valor
+  (`R$ -120,00`). O primeiro não é palpite: é como esta mesma fatura escreve
+  dinheiro negativo, no "- R$ 17,40 de ajuste por teto de juros" da primeira
+  página. Ler só o segundo faria um estorno impresso do jeito da própria
+  fatura virar compra, sem avisar.
+- A prévia **não** sugere `forma_pagamento` para o estorno, ao contrário da
+  compra (`credito`). Só saída tem forma, e sugerir a que for faria a
+  confirmação ser recusada com `422`.
+- A prévia sugere categoria ao estorno pelas mesmas regras da compra, porque é
+  a categoria que decide de qual gasto o valor sai.
+
+**Continua sendo limitação conhecida:** o *formato real* de um estorno nesta
+fatura nunca foi visto. Se o Mercado Pago o marcar de outro jeito — uma seção
+separada de créditos, uma palavra em vez de sinal —, o leitor vai tratá-lo como
+compra. Segue registrado como limitação, e não como defeito escondido, porque
+a alternativa seria escrever de memória o formato de uma linha que ninguém
+viu.
+
+Extrato de **conta** (OFX, CSV, XLSX e PDF) não muda: o banco não diferencia
+estorno de qualquer outro crédito, então chega como entrada, e a pessoa troca
+o tipo para "Estorno" na prévia, se for o caso.
 
 ## Consequências
 

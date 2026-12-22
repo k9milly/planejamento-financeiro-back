@@ -457,6 +457,9 @@ Se o ano corrente ainda não foi criado, devolve lista vazia.
 | `POST`/`PATCH` | `/anos/{ano}/lancamentos` | alterado — `compra_parcelada_id`, `numero_parcela` na saída | idem |
 | `GET` | `/anos/{ano}/lancamentos` | alterado — filtros `forma_pagamento`, `parcelado`, `valor_min`, `valor_max` | seção 23 |
 | `GET` | `/anos/{ano}/cartoes/{id}/fatura/{mes}` | alterado — `total_comprometido` | seção 24 |
+| `POST`/`PATCH` | `/anos/{ano}/lancamentos` | alterado — tipo `estorno` | ADR-21 |
+| `GET` | `/anos/{ano}/resumo` | alterado — `estornos` por mês, `total_estornos` no ano, `saidas` líquida | ADR-21 |
+| `POST` | `/anos/{ano}/importacao/previa` | alterado — `tipo_sugerido` pode ser `estorno` | ADR-21 |
 
 ### Filtros do `GET /anos/{ano}/lancamentos` (13/11/2026)
 
@@ -487,6 +490,52 @@ Três regras que a tela precisa conhecer, porque duas delas devolvem `422`:
 `parcelado=true` traz o que tem `compra_parcelada_id` **ou** `numero_parcela`:
 são as duas origens de parcela, o botão Parcelar (ADR-14) e a fatura
 importada (ADR-19).
+
+### Estorno (ADR-21)
+
+Tipo novo de lançamento, `tipo: "estorno"`, para dinheiro que voltou de uma
+compra. **Abate dos gastos, e não conta como entrada**: uma blusa de R$ 100
+devolvida deixa o mês e a categoria com R$ 0, e `entradas` não se mexe.
+
+```ts
+// POST /anos/{ano}/lancamentos
+{
+  tipo: "estorno",
+  valor: "100.00",          // sempre positivo; o sinal vem do tipo
+  data: "2026-12-22",
+  conta_id: 3,              // conta corrente OU cartão: é onde o estorno entra
+  categoria_id: 7,          // opcional na API; a tela pede
+  descricao: "Devolução da blusa"
+  // proibidos (422): forma_pagamento, caixinha_id, destino, conta_destino_id
+}
+```
+
+**O que muda no `GET /anos/{ano}/resumo` — e quebra leitura ingênua:**
+
+- `saidas` de cada mês passa a ser **líquida**: gastos menos estornos. Para o
+  gasto bruto, some `estornos` de volta.
+- `estornos` (novo, por mês) é o quanto foi abatido, para o abatimento não
+  ficar escondido. `total_estornos` faz o mesmo para o ano, e `total_saidas`
+  também é líquido.
+- `saidas` e um gasto de categoria **podem ficar negativos** num mês com mais
+  estorno que gasto. É verdadeiro e não é arredondado para zero.
+- O estorno abate no mês da **data do estorno**, não da compra original: não
+  há vínculo com a compra.
+- `gastos_por_categoria[].percentual` é a fatia do total **líquido**, e só é
+  calculado quando esse total é positivo; com total zero ou negativo vem
+  `0.0`. Mesmo com total positivo, uma categoria negativa tem percentual
+  negativo e as outras podem passar de 100. Quem desenha gráfico de pizza
+  precisa tratar isso.
+
+**Na conta:** num corrente, o saldo sobe. Num cartão, a dívida cai e a fatura
+do mês da data do estorno abaixa — e o `total_comprometido` também, se a data
+for posterior ao mês consultado. **Não é pagamento da fatura.**
+
+**Importação:** a linha de valor negativo da fatura do Mercado Pago chega
+como `tipo_sugerido: "estorno"`, sem `forma_pagamento_sugerida`. Se a prévia
+trouxer `credito` num estorno, a confirmação seria recusada; por isso ele vem
+`null`. Extrato de conta continua chegando como `entrada`: o banco não
+distingue, e a pessoa troca o tipo na prévia.
 
 ---
 
