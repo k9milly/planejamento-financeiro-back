@@ -956,7 +956,7 @@ escrever um script de correção com `--simular`, no mesmo padrão de
 compra de R$ 100 e um estorno de R$ 100 na mesma categoria fecha com saídas
 R$ 0 e categoria R$ 0, e `entradas` não muda.
 
-### 16b — Pagamento de fatura (ADR-22)
+### 16b — Pagamento de fatura (ADR-22) — implementado
 
 - `FaturaOut`: `situacao` calculada (`pendente` / `parcial` / `paga` /
   `sem_valor`), `pagamentos`, `total_pago_no_mes`. Sai `lancamento_id`, ou

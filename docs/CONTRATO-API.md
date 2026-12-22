@@ -120,84 +120,176 @@ do frontend, porque o backend já garante a separação.
 
 ---
 
-## `FaturaMensal` — endpoints novos
+## Fatura do cartão (ADR-0003, revisto pelo ADR-22)
 
 Prefixo: `/anos/{ano}/cartoes/{cartao_id}/fatura`
 
+> **Mudou em 22/12/2026, e quebra o front.** Antes a fatura guardava **um**
+> pagamento por mês e a situação (`pago`/`pendente`) como um registro. Isso
+> podia contradizer o valor: pagar no dia 10, comprar no dia 15 e a fatura
+> seguia "paga", com dinheiro em aberto e sem botão para pagar. Agora **a
+> situação é calculada** do valor em aberto e dos pagamentos do mês, e cada
+> pagamento é um lançamento comum. O título da seção ainda é o nome da tabela
+> antiga (`FaturaMensal`) porque ela continua existindo, só não é mais lida.
+
 ### `GET /anos/{ano}/cartoes/{cartao_id}/fatura/{mes}`
 
-> **Corrigido em relação ao rascunho.** O mês vai no caminho, não em
-> `?mes=`. É o que o backend implementa e o que já está em produção, e casa
-> com `pagar`/`desfazer` logo abaixo, que sempre foram assim — usar query
-> param só no `GET` deixaria os três inconsistentes entre si.
-
-Resposta:
+O mês vai no caminho, não em `?mes=`.
 
 ```ts
 interface FaturaOut {
   cartao_id: number;
   ano: number;
   mes: number;
-  valor_em_aberto: string;      // Decimal como string, igual ao resto da API
-  total_comprometido: string;   // o que ainda vai ser cobrado, parcelas futuras incluidas
-  situacao: 'pendente' | 'pago';
-  lancamento_id: number | null; // preenchido se `situacao=pago`
-  dia_vencimento: number;       // espelha `Conta.dia_vencimento_fatura`, pra conveniência do calendário
+  valor_em_aberto: string;      // Decimal como string; negativo = crédito a favor
+  total_comprometido: string;   // o que ainda vai ser cobrado, parcelas futuras incluídas
+  total_pago_no_mes: string;    // novo: soma dos pagamentos com data dentro do mês
+  situacao: 'pendente' | 'parcial' | 'paga' | 'sem_valor';  // MUDOU: era 'pendente' | 'pago'
+  pagamentos: LancamentoOut[];  // novo: os pagamentos do mês, do mais antigo ao mais novo
+  dia_vencimento: number;       // espelha `Conta.dia_vencimento_fatura`
+  // `lancamento_id`: REMOVIDO. Um mês pode ter vários pagamentos.
 }
 ```
 
+**O que cada situação significa:**
+
+| `valor_em_aberto` | Pagamentos no mês | `situacao` |
+| --- | --- | --- |
+| > 0 | nenhum | `pendente` |
+| > 0 | algum | `parcial` |
+| ≤ 0 | algum | `paga` |
+| ≤ 0 | nenhum | `sem_valor` |
+
+- **`parcial` vale para dois casos**: pagou uma parte, ou pagou tudo e comprou
+  de novo depois. O segundo é o que foi relatado. O botão de pagar existe
+  sempre que `valor_em_aberto > 0`.
+- **`paga` não quer dizer `valor_em_aberto == 0`**: com crédito a favor
+  (negativo) e algum pagamento, também é `paga`. A tela pode dizer "crédito de
+  R$ X".
+- **A fatura é cumulativa.** A dívida de um mês sem pagamento passa para o
+  seguinte, que aparece `pendente` mesmo sem nenhuma compra nele.
+
+**O que conta como pagamento** — só dois lançamentos, com data dentro do mês:
+
+| Quem pagou | Lançamento |
+| --- | --- |
+| Uma conta sua | `transferencia`, do corrente para o cartão |
+| Outra pessoa | `entrada` na própria conta-cartão |
+
+**Estorno não é pagamento.** Ele abaixa a fatura (ADR-21), mas é gasto que
+deixou de existir, e não dinheiro que alguém pagou. Uma fatura toda estornada
+fica `sem_valor`, nunca `paga`. Os pagamentos antigos (os que a tabela antiga
+apontava) já eram transferências e continuam contando sozinhos.
+
 **`total_comprometido`** (13/11/2026) responde uma pergunta diferente de
-`valor_em_aberto`. A fatura do mes e "quanto devo ate o fim deste mes"; o
-comprometido e "quanto ja esta lancado e ainda vai ser cobrado":
+`valor_em_aberto`. A fatura do mês é "quanto devo até o fim deste mês"; o
+comprometido é "quanto já está lançado e ainda vai ser cobrado":
 
 ```
 total_comprometido =
     valor_em_aberto
   + saidas nesse cartao com data depois do ultimo dia do mes, em qualquer ano
-  - transferencias para esse cartao no mesmo intervalo
+  - transferencias, entradas e estornos nesse cartao no mesmo intervalo
 ```
 
-O **"em qualquer ano" e o ponto todo.** Este numero nao pode sair de
+O **"em qualquer ano" é o ponto todo.** Este número não pode sair de
 `GET /anos/{ano}/resumo`: o resumo para em dezembro, e uma compra em 12x feita
 em novembro tem dez parcelas no ano seguinte. Pelo resumo, R$ 120,00 em 12x
-apareceriam como R$ 20,00 — subestimar a divida e o pior erro possivel aqui.
+apareceriam como R$ 20,00 — subestimar a dívida é o pior erro possível aqui.
 
-Dois avisos para a tela:
-
-- **A fatura de um mes e cumulativa.** Com novembro em aberto, a fatura de
-  dezembro cobra as duas parcelas, nao so a de dezembro. Entao pagar dezembro
-  quita o cartao e zera o comprometido.
-- **O numero pode ser negativo**, quando se pagou adiantado mais do que se
-  deve. `valor_em_aberto` ja se comporta assim, e forcar zero num dos dois
+- **A fatura de um mês é cumulativa.** Com novembro em aberto, a fatura de
+  dezembro cobra as duas parcelas, não só a de dezembro. Então pagar dezembro
+  quita o cartão e zera o comprometido.
+- **O número pode ser negativo**, quando se pagou adiantado mais do que se
+  deve. `valor_em_aberto` já se comporta assim, e forçar zero num dos dois
   faria os dois discordarem sobre o mesmo fato na mesma tela.
 
 ### `POST /anos/{ano}/cartoes/{cartao_id}/fatura/{mes}/pagar`
 
-Corpo (opcional):
+Registra **um** pagamento. Pode haver vários por mês.
 
 ```ts
-{ conta_pagamento_id?: number | null }
+interface FaturaPagar {
+  valor?: string;                       // omitido = tudo que está em aberto
+  origem?: 'conta' | 'terceiro';        // omitido = 'conta'
+  conta_pagamento_id?: number;          // só com origem 'conta'; omitido = conta padrão do cartão
+  pagador?: string;                     // só com origem 'terceiro'; opcional, vai para a descrição
+  data?: string;                        // omitido = dia do vencimento; precisa ser do mês da fatura
+}
 ```
 
-- Se omitido, usa `Conta(cartao).conta_pagamento_padrao_id`.
-- Se nenhum dos dois existir: `422 "Informe de qual conta a fatura será paga."`
-- Idempotente: chamar de novo com a fatura já paga devolve **o mesmo
-  lançamento**, sem duplicar nada.
+O corpo inteiro é opcional. Sem nada, paga **tudo** o que está em aberto, a
+partir da conta padrão do cartão — o que a rota sempre fez. Por isso `origem`
+assume `conta`: um cliente que mande só `{conta_pagamento_id}`, o único corpo
+possível até aqui, continua funcionando.
 
-  > **Corrigido em relação ao rascunho**, que dizia `200` na segunda chamada.
-  > A resposta é `201` nas duas vezes — o status vem fixo do decorador da
-  > rota. Conferido na execução da Fase 3, e vale igual para
-  > `gastos-fixos/.../pagar`. Não muda nada para quem consome (mesmo corpo,
-  > ambos 2xx); se um dia o rigor de REST importar, distinguir criado de
-  > já-existente é uma mudança de código pequena, mas seria uma mudança de
-  > comportamento em produção, então fica registrada e não feita.
-- Resposta: `LancamentoOut` do lançamento `transferencia` criado (ou já
-  existente).
+- **`origem: 'conta'`**: `TRANSFERENCIA` do corrente para o cartão. Não mexe em
+  entradas nem saídas, e o saldo da conta cai.
+- **`origem: 'terceiro'`**: `ENTRADA` na conta-cartão. **Conta como entrada do
+  mês** (é dinheiro que você recebeu e usou para pagar), e nenhuma conta sua
+  perde saldo.
+- Resposta: `201` com o `LancamentoOut` do pagamento criado.
 
-### `POST /anos/{ano}/cartoes/{cartao_id}/fatura/{mes}/desfazer`
+**`422`:**
 
-- Sem corpo. `204 No Content`. Apaga o lançamento gerado, volta
-  `situacao=pendente`.
+| Quando | Mensagem |
+| --- | --- |
+| nada em aberto | "Não há fatura em aberto para pagar neste mês." |
+| `valor` ≤ 0 | validação do campo |
+| `valor` maior que o em aberto | "O valor informado (R$ X) é maior que o que está em aberto (R$ Y)." |
+| `data` fora do mês da fatura | "A data do pagamento precisa estar em MM/AAAA…" |
+| `origem: 'terceiro'` com `conta_pagamento_id` | recusado, não ignorado |
+| `origem: 'conta'` com `pagador` | recusado, não ignorado |
+| origem `conta` sem conta padrão nem informada | "…informe de qual conta a fatura sai." |
+| conta de pagamento que não é corrente | "A conta de pagamento precisa ser uma conta corrente." |
+
+**Os campos que contradizem a origem são recusados, não ignorados.**
+`origem: 'terceiro'` com `conta_pagamento_id` deixaria a pessoa achar que a
+conta dela foi debitada, quando nenhuma conta perde saldo. A tela não deve
+mandar os dois.
+
+**A idempotência acabou, e foi trocada.** Antes, chamar duas vezes devolvia o
+mesmo pagamento. Agora a proteção é o próprio valor: depois do primeiro
+pagamento o em aberto cai, e um segundo clique é recusado com `422`. Para o
+toque duplo no botão isso quer dizer que **o segundo clique recebe um erro**,
+mesmo que o primeiro tenha dado certo — a tela deve desabilitar o botão
+enquanto a requisição anda, e tratar esse `422` como "já foi pago", e não como
+falha.
+
+Dois pagamentos **simultâneos** também não passam do em aberto: o backend
+serializa quem paga o mesmo cartão, e o segundo lê o valor já descontado.
+
+### Desfazer um pagamento
+
+Não há rota para isso: **desfazer é apagar o lançamento**, com o `id` que vem
+em `pagamentos`:
+
+```
+DELETE /anos/{ano}/lancamentos/{id}   →   204
+```
+
+A situação se recalcula sozinha.
+
+### `POST /anos/{ano}/cartoes/{cartao_id}/fatura/{mes}/desfazer` — OBSOLETA
+
+Responde sempre **`410 Gone`**, com a instrução acima. Está marcada como
+`deprecated` no OpenAPI. Não responde `204` de propósito: uma rota que diz
+"feito" sem desfazer nada deixaria a pessoa achando que o pagamento sumiu com o
+dinheiro ainda descontado.
+
+### `ENTRADA` passa a valer em conta-cartão
+
+É o que torna possível o pagamento por terceiro, e vale também para o cadastro
+comum de lançamentos (`POST /anos/{ano}/lancamentos` com `tipo: 'entrada'` e
+`conta_id` de um cartão). A regra do ADR-0002 não mudou: dinheiro não *sai* de
+um cartão. Saída que não é no crédito, guardado, retirado e rendimento
+continuam recusados ali.
+
+### Alertas
+
+`GET /alertas` deixou de consultar a tabela antiga. A fatura alerta **enquanto
+houver valor em aberto** no mês corrente, e só isso: pagar zera o valor, e uma
+compra nova o faz voltar, sem ninguém gravar nada.
 
 ---
 
@@ -456,7 +548,9 @@ Se o ano corrente ainda não foi criado, devolve lista vazia.
 | `POST`/`DELETE` | `/anos/{ano}/compras-parceladas` | **novo** | ADR-14 |
 | `POST`/`PATCH` | `/anos/{ano}/lancamentos` | alterado — `compra_parcelada_id`, `numero_parcela` na saída | idem |
 | `GET` | `/anos/{ano}/lancamentos` | alterado — filtros `forma_pagamento`, `parcelado`, `valor_min`, `valor_max` | seção 23 |
-| `GET` | `/anos/{ano}/cartoes/{id}/fatura/{mes}` | alterado — `total_comprometido` | seção 24 |
+| `GET` | `/anos/{ano}/cartoes/{id}/fatura/{mes}` | alterado — `total_comprometido`; **ADR-22: `situacao` com 4 valores, `pagamentos`, `total_pago_no_mes`, sem `lancamento_id` (quebra o front)** | seção 24 e ADR-22 |
+| `POST` | `/anos/{ano}/cartoes/{id}/fatura/{mes}/pagar` | alterado — `valor`, `origem`, `pagador`, `data`; **não é mais idempotente** | ADR-22 |
+| `POST` | `/anos/{ano}/cartoes/{id}/fatura/{mes}/desfazer` | **obsoleta, responde `410`** | ADR-22 |
 | `POST`/`PATCH` | `/anos/{ano}/lancamentos` | alterado — tipo `estorno` | ADR-21 |
 | `GET` | `/anos/{ano}/resumo` | alterado — `estornos` por mês, `total_estornos` no ano, `saidas` líquida | ADR-21 |
 | `POST` | `/anos/{ano}/importacao/previa` | alterado — `tipo_sugerido` pode ser `estorno` | ADR-21 |

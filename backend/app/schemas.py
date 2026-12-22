@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -334,11 +335,13 @@ def validar_conta_compativel(
     qual for a forma de pagamento, e todo lançamento que não seja saída ou
     transferência, exige conta corrente. Só a saída no crédito exige cartão.
 
-    **O estorno é a exceção, e vale nos dois** (ADR-21). A regra não é violada:
-    ela diz que dinheiro não *sai* de um cartão, e o estorno faz o contrário —
-    entra, e a dívida diminui. Numa conta corrente, é o dinheiro que volta.
+    **O estorno e a entrada são as exceções, e valem nos dois** (ADR-21 e
+    ADR-22). A regra não é violada: ela diz que dinheiro não *sai* de um cartão,
+    e os dois fazem o contrário — entram, e a dívida diminui. Num cartão, a
+    entrada é o pagamento de fatura feito por outra pessoa (um pix de alguém
+    direto para o cartão); numa conta corrente, é o dinheiro de sempre.
     """
-    if tipo is TipoLancamento.ESTORNO:
+    if tipo in (TipoLancamento.ESTORNO, TipoLancamento.ENTRADA):
         return
 
     exige_cartao = (
@@ -548,14 +551,56 @@ class GastoFixoOut(_Base):
 # --------------------------------------------------------------------------- #
 # Fatura do cartão de crédito
 # --------------------------------------------------------------------------- #
-class FaturaPagar(BaseModel):
-    """Corpo opcional do pagamento: de qual conta o dinheiro sai.
+class SituacaoFatura(str, Enum):
+    """Onde a fatura de um mês está, **calculada** a cada leitura (ADR-22).
 
-    Quando omitido, usa `conta_pagamento_padrao_id` do cartão — 422 se nenhum
-    dos dois existir, porque não há como pagar sem saber de onde sai o dinheiro.
+    Nunca é gravada. Já foi (`FaturaMensal.situacao`), e por ser um registro e
+    não uma consequência, podia contradizer o valor: pagou no dia 10, comprou
+    de novo no dia 15, e a fatura seguia "paga" com dinheiro em aberto. Agora
+    sai do valor em aberto e dos pagamentos do mês, e os dois não podem mais
+    discordar.
     """
 
+    PENDENTE = "pendente"  # há valor e nenhum pagamento
+    PARCIAL = "parcial"  # há valor e já houve pagamento
+    PAGA = "paga"  # não há mais valor, e houve pagamento
+    SEM_VALOR = "sem_valor"  # não há valor e nunca houve pagamento
+
+
+class FaturaPagar(BaseModel):
+    """O que a pessoa informa ao pagar uma fatura (ADR-22).
+
+    Tudo é opcional, e o corpo inteiro também: sem nada, paga **tudo o que está
+    em aberto** a partir da conta padrão do cartão — o mesmo que a rota sempre
+    fez. `origem` assume `conta` por isso: um cliente que mande só
+    `{"conta_pagamento_id": 3}`, que foi o único corpo possível até aqui,
+    continua funcionando em vez de ganhar um 422 por um campo que nem existia.
+
+    Os campos que contradizem a origem são **recusados**, não ignorados.
+    `origem: "terceiro"` com `conta_pagamento_id` deixaria a pessoa achar que a
+    conta dela foi debitada, quando o pagamento entrou como entrada no cartão e
+    nenhuma conta perdeu saldo. Num app de finanças, esse engano é pior que um
+    erro visível.
+    """
+
+    valor: Decimal | None = Field(
+        default=None, gt=0, max_digits=12, decimal_places=2
+    )
+    origem: Literal["conta", "terceiro"] = "conta"
     conta_pagamento_id: int | None = None
+    pagador: str | None = Field(default=None, max_length=80)
+    data: date | None = None
+
+    @model_validator(mode="after")
+    def _origem_coerente(self) -> "FaturaPagar":
+        if self.origem == "terceiro" and self.conta_pagamento_id is not None:
+            raise ValueError(
+                "'conta_pagamento_id' só se aplica à origem 'conta'. Num "
+                "pagamento feito por outra pessoa nenhuma conta sua perde saldo."
+            )
+        if self.origem == "conta" and self.pagador:
+            raise ValueError("'pagador' só se aplica à origem 'terceiro'.")
+        return self
 
 
 class FaturaOut(BaseModel):
@@ -571,8 +616,16 @@ class FaturaOut(BaseModel):
     # dezembro — uma compra em 12x feita em novembro tem dez parcelas no ano
     # seguinte. Ver seção 24 da spec.
     total_comprometido: Decimal
-    situacao: SituacaoGastoFixo
-    lancamento_id: int | None
+    # Soma dos pagamentos com data dentro do mês. Pode passar do que sobrou em
+    # aberto: quem pagou R$ 100 e depois comprou R$ 50 tem 100 pagos e 50 em
+    # aberto.
+    total_pago_no_mes: Decimal
+    situacao: SituacaoFatura
+    # Cada pagamento do mês, para a tela listar e oferecer "Desfazer". Desfazer
+    # é apagar o lançamento (`DELETE /anos/{ano}/lancamentos/{id}`) — não há
+    # rota própria. Substitui `lancamento_id`, que não cabe mais: um mês pode ter
+    # vários pagamentos.
+    pagamentos: list[LancamentoOut]
     # Espelha `Conta.dia_vencimento_fatura`. Vem junto para o calendário de
     # vencimentos não precisar cruzar esta resposta com a lista de contas.
     dia_vencimento: int

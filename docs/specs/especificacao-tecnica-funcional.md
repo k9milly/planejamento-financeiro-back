@@ -1879,12 +1879,13 @@ interface FaturaOut {
 // POST /anos/{ano}/cartoes/{cartao_id}/fatura/{mes}/pagar
 interface FaturaPagar {
   valor?: string;                // omitido = tudo que está em aberto
-  origem: "conta" | "terceiro";
-  conta_pagamento_id?: number;   // origem "conta"
-  pagador?: string;              // origem "terceiro", opcional
+  origem?: "conta" | "terceiro"; // omitido = "conta"
+  conta_pagamento_id?: number;   // só com origem "conta"
+  pagador?: string;              // só com origem "terceiro", opcional
   data?: string;                 // omitido = dia do vencimento; precisa ser do mês da fatura
 }
-// 422: valor ≤ 0, valor maior que o em aberto, nada em aberto, data fora do mês.
+// 422: valor ≤ 0, valor maior que o em aberto, nada em aberto, data fora do mês,
+// e os campos que contradizem a origem (terceiro + conta_pagamento_id, conta + pagador).
 ```
 
 - Origem `conta`: gera `TRANSFERENCIA` da conta corrente para o cartão. Não
@@ -1892,7 +1893,9 @@ interface FaturaPagar {
 - Origem `terceiro`: gera `ENTRADA` na conta-cartão. Conta como entrada do
   mês (decisão da Kamilly), e nenhuma conta dela perde saldo.
 - **Desfazer** um pagamento = `DELETE /anos/{ano}/lancamentos/{id}` com o id
-  que vem em `pagamentos`. A rota `…/fatura/{mes}/desfazer` fica obsoleta.
+  que vem em `pagamentos`. A rota `…/fatura/{mes}/desfazer` responde `410`.
+- **O segundo clique recebe `422`** (o em aberto já caiu). A tela desabilita o
+  botão enquanto a requisição anda e trata esse erro como "já foi pago".
 
 ### Na tela
 
