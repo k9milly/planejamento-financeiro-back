@@ -318,7 +318,8 @@ significado, não faz sentido um terceiro enum idêntico.
 
 ## Fora de escopo (explicitamente, para não crescer sozinho)
 
-- Dia de **fechamento** da fatura (distinto do vencimento) — ver ADR-0003.
+- Dia de **fechamento** da fatura (distinto do vencimento) — ver ADR-0003; passou
+  a ser tratado no ADR-23 (proposto).
 - Limite de crédito e alerta de limite.
 - Parcelamento de compra no crédito (uma compra parcelada em N lançamentos
   futuros).

@@ -101,7 +101,7 @@ o ADR-0003). Uma compra feita depois do fechamento entra, no banco, na fatura
 do mês seguinte, e aqui a parcela 1 fica no mês da compra. A regra deste ADR
 erra do mesmo jeito que o parcelamento manual, o que é melhor do que errar de
 jeitos diferentes. Modelar o fechamento é uma extensão natural, e merece ADR
-próprio quando for pedida.
+próprio quando for pedida. **Resolvido pelo `ADR-23`.**
 
 ## Alternativas consideradas
 
