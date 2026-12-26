@@ -1002,10 +1002,11 @@ Os dias de fechamento e de vencimento passam a ter **histórico por fatura**
 (tabela `ciclos_fatura`), para a Kamilly poder mudá-los quando o banco mudar
 sem reescrever as faturas antigas.
 
-### 17a — O histórico de dias (nenhum cálculo muda)
+### 17a — O histórico de dias (nenhum cálculo muda) — implementada
 
-- **Migração:** `ciclos_fatura`, `UNIQUE (conta_id, vigente_desde)`, uma linha-base
-  por cartão existente com o vencimento atual. Backup antes.
+- **Migração:** `ciclos_fatura`, `UNIQUE (conta_id, vigente_desde)`, vazia, e
+  `contas.dia_fechamento_fatura`. A base fica no próprio cartão, não numa linha
+  (ver "O que a implementação da 17a decidiu diferente" no ADR-23). Backup antes.
 - `ComEspaco` (ADR-15): a fixture `dois_espacos` precisa semear a tabela.
 - `services/ciclos.py` com `ciclo_vigente`.
 - `PATCH /contas/{id}` com `vigente_desde` e `dia_fechamento_fatura`;

@@ -44,11 +44,15 @@ def obter(
     db: Session = Depends(get_db),
 ) -> FaturaOut:
     cartao = _obter_cartao(cartao_id, db)
+    # Os dias são os que valem **para esta fatura**: o banco pode ter mudado o
+    # vencimento no meio do ano, e a fatura antiga continua com o dia antigo
+    # (ADR-23).
+    dias = cartao.dias_da_fatura(ano_ref.ano, mes)
     # A API já exige dia de vencimento para criar ou editar um cartão, então
     # `None` aqui só aparece em dado mexido direto no banco. Vale a checagem
     # explícita: sem ela o Pydantic devolveria um 500 opaco ao montar a
     # resposta, que declara o campo como obrigatório.
-    if cartao.dia_vencimento_fatura is None:
+    if dias.dia_vencimento is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
@@ -70,7 +74,7 @@ def obter(
         total_pago_no_mes=sum((p.valor for p in pagamentos), Decimal("0.00")),
         situacao=situacao_da_fatura(em_aberto, pagamentos),
         pagamentos=[LancamentoOut.model_validate(p) for p in pagamentos],
-        dia_vencimento=cartao.dia_vencimento_fatura,
+        dia_vencimento=dias.dia_vencimento,
     )
 
 
@@ -232,7 +236,8 @@ def _data_do_pagamento(
 
     # O dia de vencimento pode não existir no mês (ex.: dia 31 em fevereiro).
     ultimo_dia = calendar.monthrange(ano_ref.ano, mes)[1]
-    dia = min(cartao.dia_vencimento_fatura or ultimo_dia, ultimo_dia)
+    vencimento = cartao.dias_da_fatura(ano_ref.ano, mes).dia_vencimento
+    dia = min(vencimento or ultimo_dia, ultimo_dia)
     return date(ano_ref.ano, mes, dia)
 
 

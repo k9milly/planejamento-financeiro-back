@@ -409,3 +409,36 @@ mês, não corrigir o dado.
 
 O Mercado Pago fecha dia 2 (informado pela Kamilly em 22/12/2026). O vencimento
 dele e os dois dias do Nubank ainda precisam ser confirmados.
+
+## O que a implementação da 17a decidiu diferente do plano (22/12/2026)
+
+- **A base fica no próprio cartão, e não numa linha-base de `ciclos_fatura`.**
+  O plano previa uma linha por cartão com os dias iniciais, preenchida pela
+  migração a partir de `contas.dia_vencimento_fatura`. Isso criaria dois lugares
+  para o mesmo dia até a coluna ser removida, e obrigaria a migração a escrever
+  em dado de produção. Em vez disso, os dias que valem **desde o início** são
+  `contas.dia_vencimento_fatura` e a coluna nova `contas.dia_fechamento_fatura`;
+  `ciclos_fatura` guarda só o que **mudou depois**. A migração cria uma tabela
+  vazia e uma coluna nula, e não toca em nenhuma linha. O comportamento é o do
+  ADR: a fatura de um mês usa a última mudança que não passe dele, ou a base.
+  Por isso o ADR diz mais acima que `contas.dia_vencimento_fatura` "deixa de ser
+  lido": ele **continua lido**, só que como a base.
+- **A base não é uma linha, então não se apaga.** `GET /contas/{id}/ciclos-fatura`
+  devolve a base como primeira linha com `id: null`; não há `id` que a alcance, e
+  o `DELETE` só enxerga mudanças.
+- **Cartão criado direto no banco funciona.** Sem nenhuma linha em
+  `ciclos_fatura`, vale a base. Isso importa para scripts e fixtures, que criam
+  `Conta` direto.
+- **`ContaOut` mostra o dia que vale hoje**, calculado pelo fuso de quem usa
+  (`services/tempo.py`), para o front que não conhece o histórico não perceber a
+  troca.
+- **As regras puras moram em `services/ciclos.py`**, e não em `services/fatura.py`
+  como o plano dizia: `dias_da_fatura`, `data_de_vencimento`, `data_de_fechamento`
+  e `erro_no_historico`. O módulo não importa os modelos, e é isso que o deixa
+  testável sozinho. A consulta ao banco virou o método `Conta.dias_da_fatura`, no
+  lugar de `ciclo_vigente`.
+- **Deixar de ser cartão apaga as mudanças** de dia dele.
+- A tabela entra no isolamento por herdar `ComEspaco`: filtro de leitura,
+  carimbo do espaço, exportação e `apagar_espaco` a alcançam sem lista escrita à
+  mão. Só `scripts/copiar_para_postgres.py` tem uma lista própria, e ela ganhou a
+  tabela.

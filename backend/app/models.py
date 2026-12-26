@@ -35,6 +35,8 @@ from sqlalchemy.orm import (
 )
 
 from app.database import Base
+from app.services.ciclos import DiasDaFatura, dias_da_fatura
+from app.services.tempo import hoje
 
 
 class TipoLancamento(str, enum.Enum):
@@ -384,6 +386,10 @@ class Conta(Base, ComEspaco):
             "dia_vencimento_fatura IS NULL OR dia_vencimento_fatura BETWEEN 1 AND 31",
             name="ck_conta_dia_vencimento_fatura",
         ),
+        CheckConstraint(
+            "dia_fechamento_fatura IS NULL OR dia_fechamento_fatura BETWEEN 1 AND 31",
+            name="ck_conta_dia_fechamento_fatura",
+        ),
         # Era global: duas famílias não conseguiriam ter um "Nubank" cada.
         UniqueConstraint("espaco_id", "nome", name="uq_conta_por_espaco"),
     )
@@ -399,7 +405,14 @@ class Conta(Base, ComEspaco):
         Enum(TipoConta, native_enum=False), nullable=False, default=TipoConta.CORRENTE
     )
     # Só relevante para tipo=cartao_credito, abaixo.
+    #
+    # Estes dois são a **base**: os dias que valem desde sempre. Quando o banco
+    # muda um deles, a mudança vira uma linha de `CicloFatura`, e as faturas
+    # antigas continuam com a base. Para o dia que vale numa fatura, use
+    # `dias_da_fatura`, nunca estas colunas direto (ADR-23).
     dia_vencimento_fatura: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Opcional: `None` é "não sei" e o cartão se comporta como antes do ADR-23.
+    dia_fechamento_fatura: Mapped[int | None] = mapped_column(Integer, nullable=True)
     conta_pagamento_padrao_id: Mapped[int | None] = mapped_column(
         ForeignKey("contas.id", ondelete="SET NULL"), nullable=True
     )
@@ -410,6 +423,67 @@ class Conta(Base, ComEspaco):
     conta_pagamento_padrao: Mapped["Conta | None"] = relationship(
         remote_side=[id], foreign_keys=[conta_pagamento_padrao_id]
     )
+    # `selectin` porque quem lista contas pergunta "que dia vale hoje" de cada
+    # uma, e carregar uma a uma seria uma consulta por cartão.
+    ciclos: Mapped[list["CicloFatura"]] = relationship(
+        back_populates="conta",
+        cascade="all, delete-orphan",
+        order_by="CicloFatura.vigente_desde",
+        lazy="selectin",
+    )
+
+    def dias_da_fatura(self, ano: int, mes: int) -> DiasDaFatura:
+        """Os dias de vencimento e fechamento que valem para a fatura de um mês."""
+        base = DiasDaFatura(self.dia_vencimento_fatura, self.dia_fechamento_fatura)
+        return dias_da_fatura(base, self.ciclos, ano, mes)
+
+    # O que a API mostra como "o dia deste cartão": o que vale para o mês de
+    # hoje. É o que um front que não conhece o histórico espera ler.
+    @property
+    def dia_vencimento_vigente(self) -> int | None:
+        agora = hoje()
+        return self.dias_da_fatura(agora.year, agora.month).dia_vencimento
+
+    @property
+    def dia_fechamento_vigente(self) -> int | None:
+        agora = hoje()
+        return self.dias_da_fatura(agora.year, agora.month).dia_fechamento
+
+
+class CicloFatura(Base, ComEspaco):
+    """Uma mudança nos dias de fechamento/vencimento de um cartão (ADR-23).
+
+    Não é "o histórico inteiro": os dias que valem desde o início moram no
+    próprio cartão, e aqui só entra o que **mudou** depois. A fatura de um mês
+    usa a mudança mais recente que não passe dele (`services/ciclos.py`).
+
+    `vigente_desde` é o primeiro dia do **mês da fatura** a partir da qual os
+    dias valem, e não a data em que alguém editou o cartão. Assim a fatura de
+    um mês antigo continua com os dias que tinha, por mais que o cartão seja
+    editado depois.
+    """
+
+    __tablename__ = "ciclos_fatura"
+    __table_args__ = (
+        UniqueConstraint("conta_id", "vigente_desde", name="uq_ciclo_conta_vigencia"),
+        CheckConstraint(
+            "dia_vencimento BETWEEN 1 AND 31", name="ck_ciclo_dia_vencimento"
+        ),
+        CheckConstraint(
+            "dia_fechamento IS NULL OR dia_fechamento BETWEEN 1 AND 31",
+            name="ck_ciclo_dia_fechamento",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conta_id: Mapped[int] = mapped_column(
+        ForeignKey("contas.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    vigente_desde: Mapped[date] = mapped_column(Date, nullable=False)
+    dia_vencimento: Mapped[int] = mapped_column(Integer, nullable=False)
+    dia_fechamento: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    conta: Mapped["Conta"] = relationship(back_populates="ciclos")
 
 
 class SaldoInicial(Base, ComEspaco):

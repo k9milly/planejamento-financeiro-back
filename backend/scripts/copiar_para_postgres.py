@@ -33,6 +33,7 @@ from app.models import (
     MembroEspaco,
     Caixinha,
     Categoria,
+    CicloFatura,
     CompraParcelada,
     Conta,
     CorFormaPagamento,
@@ -57,6 +58,8 @@ ORDEM = [
     MembroEspaco,
     Categoria,
     Conta,
+    # Só as mudanças de dia; os dias de base moram na própria conta (ADR-23).
+    CicloFatura,
     Ano,
     SaldoInicial,
     RegraCategorizacao,

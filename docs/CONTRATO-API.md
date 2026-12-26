@@ -51,7 +51,8 @@ export type TipoConta = 'corrente' | 'cartao_credito';
 | `ordem` | `int` | não (default `0`) | já existe |
 | `ativa` | `bool` | — (saída) | já existe |
 | `tipo` | `TipoConta` | não (default `corrente`) | **novo** |
-| `dia_vencimento_fatura` | `int \| null` (1–31) | sim quando `tipo=cartao_credito`; deve ser `null` quando `tipo=corrente` | **novo** |
+| `dia_vencimento_fatura` | `int \| null` (1–31) | sim quando `tipo=cartao_credito`; deve ser `null` quando `tipo=corrente` | **novo**. Na **saída** é o dia que vale **hoje** (ADR-23): se o banco mudou o dia, é o da mudança em vigor, e não o do cadastro |
+| `dia_fechamento_fatura` | `int \| null` (1–31) | não; só aceito quando `tipo=cartao_credito` | **novo** (ADR-23). `null` = não informado: a fatura se comporta como antes. Na saída, também o que vale hoje |
 | `conta_pagamento_padrao_id` | `int \| null` | opcional, só relevante quando `tipo=cartao_credito`; deve ser `null` quando `tipo=corrente` | **novo** |
 
 - `POST /contas` e `PATCH /contas/{id}`: aceitam os 3 campos novos, com a
@@ -60,6 +61,65 @@ export type TipoConta = 'corrente' | 'cartao_credito';
   Sem o param, devolve todas (como hoje).
 - `DELETE /contas/{id}`: comportamento inalterado (desativa se em uso —
   agora "em uso" também considera `FaturaMensal`, não só `Lancamento`/`GastoFixo`).
+
+### Mudar o dia de fechamento ou de vencimento (ADR-23, 17a)
+
+Os dias de um cartão têm **histórico por fatura**: quando o banco muda um dia, as
+faturas antigas continuam com o dia que tinham. Quem decide isso é o campo novo
+`vigente_desde` do `PATCH /contas/{id}`:
+
+```ts
+// PATCH /contas/{id}
+interface ContaAtualizar {
+  // ... campos de sempre ...
+  dia_vencimento_fatura?: number;
+  dia_fechamento_fatura?: number | null;
+  vigente_desde?: string;   // "AAAA-MM": a partir de qual FATURA os dias valem
+}
+```
+
+| `vigente_desde` | O que acontece |
+| --- | --- |
+| `"2027-03"` | Cria (ou troca) a mudança da fatura de março/2027. As faturas anteriores **não mudam**. É o caso "o banco mudou o dia" |
+| omitido, cartão **sem** mudanças registradas | Troca os dias do cartão inteiro. É o caso "errei o dia no cadastro", e **o que o front de hoje já faz** |
+| omitido, cartão **com** mudanças registradas | `422`: trocar tudo apagaria o histórico sem ninguém ter pedido |
+
+Regras:
+
+- Mudar só um dos dois copia o outro do que valia naquela fatura. Para tirar o
+  fechamento, mande `dia_fechamento_fatura: null` explicitamente.
+- `vigente_desde` sem nenhum dos dois dias, em conta que não é cartão, em formato
+  diferente de `AAAA-MM` ou com ano fora de 2000–2100: `422`.
+- **Uma mudança não pode fazer uma fatura fechar antes da anterior** (uma compra
+  ficaria em duas faturas): `422` com a explicação. Só se aplica quando os dois
+  meses têm dia de fechamento.
+- Mudar o `tipo` de um cartão para `corrente` apaga as mudanças dele.
+
+**Sugestão para a tela:** ao editar um dia de um cartão que já tem lançamentos,
+perguntar "a partir de qual fatura?", com a próxima fatura como padrão, e
+oferecer "corrigir desde o início" (omite o `vigente_desde`) para o erro de
+cadastro. Se o cartão já tem mudanças, "corrigir desde o início" não existe: o
+`422` acima é a resposta, e a tela deve sempre mandar `vigente_desde`.
+
+```ts
+// GET /contas/{id}/ciclos-fatura   — só para cartão; senão 404
+// Do mais antigo ao mais novo. A primeira linha (id: null) é a base.
+interface CicloFaturaOut {
+  id: number | null;            // null na primeira linha: a base, que vale desde o início
+  vigente_desde: string | null; // "AAAA-MM"; null = desde o início
+  dia_vencimento: number | null;
+  dia_fechamento: number | null;
+}
+
+// DELETE /contas/{id}/ciclos-fatura/{ciclo_id}   → 204
+// Desfaz uma mudança: as faturas voltam ao dia anterior. A base não tem `id`,
+// logo não se apaga. 404 se a mudança não é deste cartão; 422 se apagá-la
+// deixaria o histórico inconsistente (mesma regra acima).
+```
+
+**`FaturaOut.dia_vencimento`** já é o dia **daquela** fatura: o front não deve
+usá-lo de `Conta`. Na 17a nada além disso muda no cálculo da fatura; o fechamento
+só passa a valer no cálculo na 17b.
 
 ---
 
@@ -146,7 +206,7 @@ interface FaturaOut {
   total_pago_no_mes: string;    // novo: soma dos pagamentos com data dentro do mês
   situacao: 'pendente' | 'parcial' | 'paga' | 'sem_valor';  // MUDOU: era 'pendente' | 'pago'
   pagamentos: LancamentoOut[];  // novo: os pagamentos do mês, do mais antigo ao mais novo
-  dia_vencimento: number;       // espelha `Conta.dia_vencimento_fatura`
+  dia_vencimento: number;       // o vencimento que vale PARA ESTA FATURA (ADR-23: pode mudar no ano)
   // `lancamento_id`: REMOVIDO. Um mês pode ter vários pagamentos.
 }
 ```
@@ -523,7 +583,9 @@ Se o ano corrente ainda não foi criado, devolve lista vazia.
 | `POST`/`PATCH` | `/anos/{ano}/lancamentos` | alterado — `forma_pagamento` | `TipoConta` já existir |
 | `POST` | `/anos/{ano}/importacao/confirmar` | alterado — `forma_pagamento` opcional; **rota renomeada** (era `.../importacao/ofx/confirmar`) | idem |
 | `POST`/`PATCH` | `/anos/{ano}/gastos-fixos` | alterado — `forma_pagamento` | idem |
-| `GET`/`POST`/`PATCH`/`DELETE` | `/contas` | alterado — `tipo`, `dia_vencimento_fatura`, `conta_pagamento_padrao_id`, filtro `?tipo=` | — |
+| `GET`/`POST`/`PATCH`/`DELETE` | `/contas` | alterado — `tipo`, `dia_vencimento_fatura`, `conta_pagamento_padrao_id`, filtro `?tipo=`; **ADR-23:** `dia_fechamento_fatura`, e `PATCH` com `vigente_desde` | — |
+| `GET` | `/contas/{id}/ciclos-fatura` | **novo** (ADR-23) | `PATCH` com `vigente_desde` |
+| `DELETE` | `/contas/{id}/ciclos-fatura/{ciclo_id}` | **novo** (ADR-23) | idem |
 | `GET` | `/anos/{ano}/resumo` | alterado — `por_cartao` em cada mês/ano | `Conta.tipo` + roteamento de crédito |
 | `GET` | `/anos/{ano}/cartoes/{cartao_id}/fatura/{mes}` | **novo** | `por_cartao` calculado |
 | `POST` | `/anos/{ano}/cartoes/{cartao_id}/fatura/{mes}/pagar` | **novo** | idem |
