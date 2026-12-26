@@ -134,6 +134,21 @@ def _povoar(sessao, marca: str, valor_marcado: str) -> dict:
     ).json()
     criados["cartao_id"] = cartao["id"]
 
+    # `ciclos_fatura` só tem linha depois que alguém muda um dia do cartão
+    # (ADR-23). A mudança vale a partir do ano seguinte, para não mexer na
+    # fatura de março que o resto desta função usa.
+    mudanca = sessao.patch(
+        f"/contas/{cartao['id']}",
+        json={
+            "dia_vencimento_fatura": 12,
+            "dia_fechamento_fatura": 3,
+            "vigente_desde": f"{ANO + 1}-01",
+        },
+    )
+    assert mudanca.status_code == 200, mudanca.text
+    ciclos = sessao.get(f"/contas/{cartao['id']}/ciclos-fatura").json()
+    criados["ciclo_id"] = ciclos[1]["id"]
+
     lancamento = sessao.post(
         f"/anos/{ANO}/lancamentos",
         json={
@@ -300,6 +315,7 @@ def _urls_de_leitura(ids: dict) -> list[str]:
         f"/anos/{ANO}/wishlist/total",
         "/categorias",
         f"/contas/{ids['conta_id']}/caixinhas",
+        f"/contas/{ids['cartao_id']}/ciclos-fatura",
         "/contas",
         "/metas-poupanca",
         "/metas-poupanca/ativas",
@@ -324,6 +340,7 @@ MOLDES_VARRIDOS = {
     "/categorias",
     "/contas",
     "/contas/{conta_id}/caixinhas",
+    "/contas/{conta_id}/ciclos-fatura",
     "/espacos/{espaco_id}",
     "/espacos/{espaco_id}/exportar",
     "/espacos/{espaco_id}/membros",
@@ -447,6 +464,30 @@ class TestEscritaCruzada:
         sessao_a, ids_b = dois_espacos["a"], dois_espacos["ids_b"]
         url = f"/contas/{ids_b['conta_id']}/caixinhas/{ids_b['caixinha_id']}"
         assert sessao_a.delete(url).status_code == 404
+
+    def test_nao_ve_nem_desfaz_a_mudanca_de_dia_do_outro(self, dois_espacos):
+        """As mudanças de dia do cartão (ADR-23) também são dado do espaço."""
+        sessao_a, sessao_b = dois_espacos["a"], dois_espacos["b"]
+        ids_b = dois_espacos["ids_b"]
+        url = f"/contas/{ids_b['cartao_id']}/ciclos-fatura"
+
+        assert sessao_a.get(url).status_code == 404
+        assert sessao_a.delete(f"{url}/{ids_b['ciclo_id']}").status_code == 404
+        # Quem confirma é o dono: base + a mudança que o A tentou apagar.
+        assert len(sessao_b.get(url).json()) == 2
+
+    def test_nao_muda_os_dias_do_cartao_do_outro(self, dois_espacos):
+        sessao_a, sessao_b = dois_espacos["a"], dois_espacos["b"]
+        ids_b = dois_espacos["ids_b"]
+
+        resposta = sessao_a.patch(
+            f"/contas/{ids_b['cartao_id']}",
+            json={"dia_vencimento_fatura": 28, "vigente_desde": f"{ANO + 2}-06"},
+        )
+        assert resposta.status_code == 404, resposta.text
+
+        ciclos = sessao_b.get(f"/contas/{ids_b['cartao_id']}/ciclos-fatura").json()
+        assert [c["vigente_desde"] for c in ciclos] == [None, f"{ANO + 1}-01"]
 
     def test_nao_apaga_meta_do_outro(self, dois_espacos):
         sessao_a, ids_b = dois_espacos["a"], dois_espacos["ids_b"]

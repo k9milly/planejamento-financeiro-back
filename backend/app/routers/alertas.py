@@ -125,14 +125,17 @@ def _de_faturas(ano_ref: Ano, hoje: date, db: Session) -> list[AlertaFaturaOut]:
     for cartao in db.query(Conta).filter(
         Conta.tipo == TipoConta.CARTAO_CREDITO, Conta.ativa.is_(True)
     ):
+        # O dia que vale para a fatura **deste mês**: se o banco mudou o
+        # vencimento, o alerta já usa o dia novo (ADR-23).
+        dia_vencimento = cartao.dias_da_fatura(hoje.year, hoje.month).dia_vencimento
         # Cartão sem dia de vencimento é dado inconsistente (a API exige o
         # campo); aqui é só ignorado, para um registro estranho não derrubar a
         # lista inteira de alertas.
-        if cartao.dia_vencimento_fatura is None:
+        if dia_vencimento is None:
             continue
-        dias = _dias_ate(cartao.dia_vencimento_fatura, hoje)
+        dias = _dias_ate(dia_vencimento, hoje)
         if dias is not None:
-            candidatos.append((cartao, dias))
+            candidatos.append((cartao, dias, dia_vencimento))
 
     if not candidatos:
         # Sem nenhum cartão a vencer, nem vale rodar o cálculo do ano.
@@ -145,7 +148,7 @@ def _de_faturas(ano_ref: Ano, hoje: date, db: Session) -> list[AlertaFaturaOut]:
     carteiras = totais_do_ano(ano_ref, db)[hoje.month - 1].por_cartao
 
     alertas = []
-    for cartao, dias in candidatos:
+    for cartao, dias, dia_vencimento in candidatos:
         carteira = carteiras.get(cartao.id)
         em_aberto = -carteira.saldo if carteira else Decimal("0.00")
         # Fatura zerada (ou com crédito a favor) não vira alerta: não há o que
@@ -157,7 +160,7 @@ def _de_faturas(ano_ref: Ano, hoje: date, db: Session) -> list[AlertaFaturaOut]:
             AlertaFaturaOut(
                 cartao_id=cartao.id,
                 nome_cartao=cartao.nome,
-                dia_vencimento_fatura=cartao.dia_vencimento_fatura,
+                dia_vencimento_fatura=dia_vencimento,
                 dias_restantes=dias,
                 valor=em_aberto,
             )

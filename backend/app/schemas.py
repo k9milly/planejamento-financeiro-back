@@ -14,7 +14,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import (
     DestinoRendimento,
@@ -42,12 +42,18 @@ class ContaCriar(BaseModel):
     tipo: TipoConta = TipoConta.CORRENTE
     # Só relevante para tipo=cartao_credito.
     dia_vencimento_fatura: int | None = Field(default=None, ge=1, le=31)
+    # Opcional mesmo num cartão: sem ele a fatura se comporta como antes do
+    # ADR-23.
+    dia_fechamento_fatura: int | None = Field(default=None, ge=1, le=31)
     conta_pagamento_padrao_id: int | None = None
 
     @model_validator(mode="after")
     def _coerencia_tipo(self) -> "ContaCriar":
         _validar_coerencia_conta(
-            self.tipo, self.dia_vencimento_fatura, self.conta_pagamento_padrao_id,
+            self.tipo,
+            self.dia_vencimento_fatura,
+            self.dia_fechamento_fatura,
+            self.conta_pagamento_padrao_id,
             ValueError,
         )
         return self
@@ -60,7 +66,22 @@ class ContaAtualizar(BaseModel):
     ativa: bool | None = None
     tipo: TipoConta | None = None
     dia_vencimento_fatura: int | None = Field(default=None, ge=1, le=31)
+    dia_fechamento_fatura: int | None = Field(default=None, ge=1, le=31)
     conta_pagamento_padrao_id: int | None = None
+    # "AAAA-MM": a partir de qual **fatura** os dias acima valem (ADR-23). Com
+    # ele, a mudança vira uma linha do histórico e as faturas anteriores não
+    # mudam. Sem ele, os dias trocam para o cartão inteiro — o que só é
+    # permitido enquanto o cartão não tem nenhuma mudança registrada.
+    vigente_desde: str | None = Field(
+        default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$", examples=["2027-03"]
+    )
+
+    @field_validator("vigente_desde")
+    @classmethod
+    def _ano_razoavel(cls, valor: str | None) -> str | None:
+        if valor is not None and not 2000 <= int(valor[:4]) <= 2100:
+            raise ValueError("O ano de 'vigente_desde' precisa estar entre 2000 e 2100.")
+        return valor
 
 
 class ContaOut(_Base):
@@ -70,18 +91,36 @@ class ContaOut(_Base):
     ordem: int
     ativa: bool
     tipo: TipoConta
-    dia_vencimento_fatura: int | None
+    # Os dias que valem **hoje**, e não os da base do cartão: com o histórico
+    # do ADR-23, o dia de um cartão depende do mês. Quem precisa do dia de uma
+    # fatura específica lê `FaturaOut` ou `GET /contas/{id}/ciclos-fatura`.
+    dia_vencimento_fatura: int | None = Field(validation_alias="dia_vencimento_vigente")
+    dia_fechamento_fatura: int | None = Field(validation_alias="dia_fechamento_vigente")
     conta_pagamento_padrao_id: int | None
+
+
+class CicloFaturaOut(BaseModel):
+    """Os dias de um cartão a partir de uma fatura (ADR-23)."""
+
+    id: int | None = Field(
+        description="`null` na primeira linha: a base, que mora no próprio cartão."
+    )
+    vigente_desde: str | None = Field(
+        description='"AAAA-MM" da primeira fatura a que os dias valem; `null` = desde o início.'
+    )
+    dia_vencimento: int | None
+    dia_fechamento: int | None
 
 
 def _validar_coerencia_conta(
     tipo: TipoConta,
     dia_vencimento_fatura: int | None,
+    dia_fechamento_fatura: int | None,
     conta_pagamento_padrao_id: int | None,
     erro,
 ) -> None:
-    """`dia_vencimento_fatura`/`conta_pagamento_padrao_id` só existem para
-    cartões, e um cartão precisa do dia de vencimento para poder lembrar."""
+    """Os campos de fatura só existem para cartões, e um cartão precisa do dia de
+    vencimento para poder lembrar. O dia de fechamento é opcional."""
     if tipo is TipoConta.CARTAO_CREDITO:
         if dia_vencimento_fatura is None:
             raise erro(
@@ -90,6 +129,8 @@ def _validar_coerencia_conta(
     else:
         if dia_vencimento_fatura is not None:
             raise erro("'dia_vencimento_fatura' só se aplica a cartões de crédito.")
+        if dia_fechamento_fatura is not None:
+            raise erro("'dia_fechamento_fatura' só se aplica a cartões de crédito.")
         if conta_pagamento_padrao_id is not None:
             raise erro(
                 "'conta_pagamento_padrao_id' só se aplica a cartões de crédito."
