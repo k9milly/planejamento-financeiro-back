@@ -26,7 +26,8 @@ from app.models import (
     SituacaoGastoFixo,
     TipoConta,
 )
-from app.routers.anos import totais_do_ano
+from app.routers.anos import aberturas_do_ano, totais_do_ano
+from app.services.fatura import ciclo_da_fatura
 from app.schemas import AlertaFaturaOut, AlertaGastoFixoOut, AlertaOut
 
 router = APIRouter(prefix="/alertas", tags=["alertas"])
@@ -141,16 +142,33 @@ def _de_faturas(ano_ref: Ano, hoje: date, db: Session) -> list[AlertaFaturaOut]:
         # Sem nenhum cartão a vencer, nem vale rodar o cálculo do ano.
         return []
 
-    # Uma passada só, e não uma por cartão: o valor em aberto sai do cálculo
-    # do ano inteiro, e `faturas._valor_em_aberto` refaria essa conta a cada
-    # chamada. Com dois cartões já seria o dobro de trabalho pelo mesmo
-    # resultado.
+    # Uma passada só, e não uma por cartão: a dívida sai do cálculo do ano
+    # inteiro, e `faturas._divida_do_cartao` refaria essa conta a cada chamada.
+    # Com dois cartões já seria o dobro de trabalho pelo mesmo resultado.
     carteiras = totais_do_ano(ano_ref, db)[hoje.month - 1].por_cartao
+    aberturas = aberturas_do_ano(ano_ref, db)
 
     alertas = []
     for cartao, dias, dia_vencimento in candidatos:
         carteira = carteiras.get(cartao.id)
-        em_aberto = -carteira.saldo if carteira else Decimal("0.00")
+        divida = -carteira.saldo if carteira else Decimal("0.00")
+        abertura = aberturas.get(cartao.id)
+        ciclo = ciclo_da_fatura(
+            db,
+            cartao,
+            ano_ref,
+            hoje.month,
+            divida,
+            abertura.saldo if abertura else Decimal("0.00"),
+            hoje=hoje,
+        )
+        # Fatura que ainda não fechou não é cobrada: o valor dela ainda cresce
+        # com cada compra, e avisar "pague R$ X" agora seria avisar de um número
+        # que muda amanhã (ADR-23). Cartão sem fechamento cadastrado tem
+        # `fechada = None` e alerta como sempre.
+        if ciclo is None or ciclo.fechada is False:
+            continue
+        em_aberto = ciclo.em_aberto
         # Fatura zerada (ou com crédito a favor) não vira alerta: não há o que
         # pagar, e `.../fatura/{mes}/pagar` recusaria a operação de qualquer
         # forma. Avisar aqui seria oferecer uma ação impossível.

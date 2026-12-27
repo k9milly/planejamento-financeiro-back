@@ -118,8 +118,8 @@ interface CicloFaturaOut {
 ```
 
 **`FaturaOut.dia_vencimento`** já é o dia **daquela** fatura: o front não deve
-usá-lo de `Conta`. Na 17a nada além disso muda no cálculo da fatura; o fechamento
-só passa a valer no cálculo na 17b.
+usá-lo de `Conta`. Desde a 17b o dia de fechamento também vale no cálculo da
+fatura (ver "O ciclo da fatura" em `GET .../fatura/{mes}`).
 
 ---
 
@@ -207,9 +207,48 @@ interface FaturaOut {
   situacao: 'pendente' | 'parcial' | 'paga' | 'sem_valor';  // MUDOU: era 'pendente' | 'pago'
   pagamentos: LancamentoOut[];  // novo: os pagamentos do mês, do mais antigo ao mais novo
   dia_vencimento: number;       // o vencimento que vale PARA ESTA FATURA (ADR-23: pode mudar no ano)
+  // --- O ciclo da fatura (ADR-23, 17b). Todos aditivos. ---
+  dia_fechamento: number | null;   // null = cartão sem fechamento cadastrado
+  data_vencimento: string;         // "AAAA-MM-DD", a data real (vencimento 31 em fevereiro = dia 28 ou 29)
+  data_fechamento: string | null;  // "AAAA-MM-DD"; null sem fechamento. Pode cair no mês ANTERIOR
+  fechada: boolean | null;         // true depois do dia do fechamento; null sem fechamento
+  a_faturar: string;               // Decimal; compras (menos estornos) que são de faturas seguintes
   // `lancamento_id`: REMOVIDO. Um mês pode ter vários pagamentos.
 }
 ```
+
+**O ciclo da fatura (ADR-23, 17b).** Com o dia de fechamento cadastrado, a dívida
+do cartão se reparte entre a fatura que já fechou e as que ainda vão fechar, e
+só a primeira é o `valor_em_aberto`:
+
+```
+valor_em_aberto = dívida do cartão no fim do mês − a_faturar
+a_faturar       = compras − estornos do cartão com data DEPOIS do fechamento
+                  desta fatura, até o último dia do mês
+```
+
+- **A fatura leva o nome do mês do vencimento.** Fecha 02/10 e vence 07/10 = a
+  fatura de outubro. Quando o vencimento é **anterior ou igual** ao fechamento
+  (fecha dia 25, vence dia 5), a fatura de outubro fecha em **25/09**: por isso
+  `data_fechamento` pode cair no mês anterior, e em janeiro, no ano anterior.
+- **A compra feita no dia do fechamento ainda é desta fatura.** A do dia seguinte
+  é da próxima. Por isso `fechada` só vira `true` no dia **depois** do
+  fechamento.
+- **Pagamentos não são classificados por fatura.** Tudo que foi pago até o fim do
+  mês abate a dívida mais antiga primeiro, que é o que o saldo acumulado já faz.
+- **Sem dia de fechamento** (`dia_fechamento: null`), nada muda: `a_faturar` é
+  `"0.00"`, `fechada` e `data_fechamento` são `null`, e `valor_em_aberto` é a
+  dívida inteira, como antes. Só `data_vencimento` ganha valor.
+- **`a_faturar` pode ser negativo.** Um estorno feito depois do fechamento é
+  crédito da próxima fatura; a atual continua devendo o que devia.
+- **`pagar` quita só a fatura.** Sem `valor`, paga o `valor_em_aberto`, e um
+  `valor` maior é `422` mesmo havendo dívida de faturas seguintes. A fatura
+  **aberta** (ainda não fechada) pode ser paga; o valor dela só cresce com novas
+  compras.
+- **`total_comprometido` não muda com o fechamento.** O fechamento reparte uma
+  dívida que já existia, e não cria nem some com dinheiro.
+- Para a tela: fatura com `fechada: false` está **aberta**, e o valor dela ainda
+  pode crescer. Vale mostrar "fecha em DD/MM" e não cobrar.
 
 **O que cada situação significa:**
 
@@ -247,7 +286,7 @@ comprometido é "quanto já está lançado e ainda vai ser cobrado":
 
 ```
 total_comprometido =
-    valor_em_aberto
+    divida do cartao no fim do mes   (= valor_em_aberto + a_faturar)
   + saidas nesse cartao com data depois do ultimo dia do mes, em qualquer ano
   - transferencias, entradas e estornos nesse cartao no mesmo intervalo
 ```
@@ -571,6 +610,9 @@ Três comportamentos que valem saber:
   ação impossível.
 - **O `valor` da fatura é o mesmo que `GET .../fatura/{mes}` devolve** em
   `valor_em_aberto`. Sai do mesmo cálculo; se os dois divergirem, é bug.
+- **Fatura que ainda não fechou não alerta** (ADR-23, 17b): o valor dela ainda
+  cresce, e avisar "pague R$ X" seria avisar de um número que muda amanhã.
+  Cartão **sem** dia de fechamento alerta como sempre.
 
 Se o ano corrente ainda não foi criado, devolve lista vazia.
 

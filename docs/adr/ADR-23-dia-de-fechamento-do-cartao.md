@@ -1,7 +1,7 @@
 # ADR-23 — Dia de fechamento do cartão: a fatura passa a ser a do ciclo, e não tudo que está em aberto
 
-**Status:** proposto (22/12/2026). Escolhas já confirmadas pela Kamilly estão
-marcadas como **(confirmado)**.
+**Status:** implementado (17a em 22/12/2026, 17b em 26/12/2026). Escolhas já
+confirmadas pela Kamilly estão marcadas como **(confirmado)**.
 
 **Revisto no mesmo dia, depois do primeiro merge:** a versão inicial guardava
 um único dia de fechamento por cartão, e mudá-lo reescrevia o passado. A
@@ -407,8 +407,9 @@ aparecem `parcial` devem passar a `paga`. Se algum continuar `parcial`, ou o dia
 está errado, ou é um pagamento realmente parcial, e os dois casos pedem olhar o
 mês, não corrigir o dado.
 
-O Mercado Pago fecha dia 2 (informado pela Kamilly em 22/12/2026). O vencimento
-dele e os dois dias do Nubank ainda precisam ser confirmados.
+Dias informados pela Kamilly: **Mercado Pago fecha dia 2 e vence dia 7; Nubank
+fecha dia 1 e vence dia 8** (26/12/2026). Nos dois o vencimento é maior que o
+fechamento, então as faturas fecham no próprio mês.
 
 ## O que a implementação da 17a decidiu diferente do plano (22/12/2026)
 
@@ -442,3 +443,42 @@ dele e os dois dias do Nubank ainda precisam ser confirmados.
   carimbo do espaço, exportação e `apagar_espaco` a alcançam sem lista escrita à
   mão. Só `scripts/copiar_para_postgres.py` tem uma lista própria, e ela ganhou a
   tabela.
+
+## O que a implementação da 17b decidiu diferente do plano (26/12/2026)
+
+- **`fatura_da_compra` ficou em `services/ciclos.py`, não em `services/fatura.py`.**
+  É uma regra pura, sem banco, e `ciclos.py` já guarda as outras duas
+  (`data_de_fechamento`, `data_de_vencimento`). `services/fatura.py` ganhou
+  `ciclo_da_fatura`, que precisa do banco para somar o `a_faturar`.
+- **O valor em aberto não usa `fatura_da_compra`.** Ele subtrai da dívida só o
+  que tem data depois do fechamento **da fatura consultada**, o que é
+  equivalente e dispensa descobrir a fatura de cada compra. As duas definições
+  existem para se conferirem: `TestDuasDefinicoes`, em
+  `tests/test_fatura_com_fechamento.py`, compara o valor da API, mês a mês e
+  com uma mudança de fechamento no meio do ano, com a soma por
+  `fatura_da_compra`.
+- **A virada do ano é protegida.** A fatura de janeiro pode fechar em dezembro,
+  e então parte do `a_faturar` tem data do ano anterior. O saldo do ano começa de
+  uma **abertura**, e não dos lançamentos do ano passado, de modo que só se pode
+  descontar dali o que a abertura realmente carrega. Isso vale quando o ano foi
+  arquivado (a dívida é copiada para a abertura), mas **não** quando o ano
+  seguinte já existia com lançamentos, e a abertura dele é preservada. Descontar
+  uma dívida que o saldo não tem daria uma fatura de janeiro **negativa**,
+  escondendo dinheiro que se deve, que é o erro que mais engana. Por isso a parte
+  do ano anterior é limitada à dívida da abertura: sem abertura, nada é descontado
+  e a fatura de janeiro fica como era antes do fechamento.
+  *Limitação conhecida:* quem **paga adiantado**, em dezembro, mais do que as
+  faturas já fechadas, vê `0.00` em janeiro em vez de um crédito. Errar para esse
+  lado nunca esconde dívida, e por isso foi o lado escolhido.
+- **`pagar` quita só a fatura.** O valor padrão é o `valor_em_aberto`, e um valor
+  maior é `422` mesmo havendo dívida de faturas seguintes: pagar a seguinte por
+  engano é fácil, e quem quiser pagá-la usa o mês dela.
+- **Fatura aberta pode ser paga.** Nada a impede: o valor dela ainda pode crescer,
+  e o que se paga abate a dívida mais antiga. Se isso confundir na tela, a
+  decisão de bloquear ou só avisar é do front e do produto.
+- **O alerta usa `fechada is False` para calar.** Cartão sem fechamento tem
+  `fechada = None` e alerta como sempre.
+- **Conferência de produção que simula.** `scripts/conferir_fechamento_fatura.py`
+  aceita `--fechamento NOME=DIA` e `--vencimento NOME=DIA` para mostrar o que
+  aconteceria **antes** de a Kamilly cadastrar os dias. Soma o `a_faturar` por
+  conta própria, sem passar pela rota nem pelo serviço.

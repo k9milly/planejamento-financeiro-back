@@ -1015,22 +1015,25 @@ sem reescrever as faturas antigas.
 - Fatura, alertas e `ContaOut` leem o histórico. Todos os testes atuais passam
   sem mudar.
 
-### 17b — O fechamento muda a fatura
+### 17b — O fechamento muda a fatura — implementada
 
-- `services/fatura.py`: `data_de_fechamento`, `data_de_vencimento`,
-  `fatura_da_compra`.
+- `services/ciclos.py`: `fatura_da_compra` (a definição de "esta compra é de
+  qual fatura"). `data_de_fechamento` e `data_de_vencimento` já vinham da 17a.
+- `services/fatura.py`: `ciclo_da_fatura` e `CicloDaFatura`, onde mora a
+  repartição da dívida.
 - `valor_em_aberto` = dívida do cartão no fim do mês menos `a_faturar`.
   `FaturaOut` ganha `dia_fechamento`, `data_fechamento`, `data_vencimento`,
   `fechada` e `a_faturar`.
 - `routers/alertas.py`: só avisa fatura fechada, ou de cartão sem fechamento.
-- **Conferência de produção, só de leitura**, no molde de
-  `scripts/conferir_situacao_fatura.py`. Nada é alterado.
+- **Conferência de produção, só de leitura:**
+  `scripts/conferir_fechamento_fatura.py`, que **simula** os dias antes de
+  cadastrá-los. Nada é alterado.
 
 Mudança **aditiva** no contrato: o front no ar continua funcionando, e o deploy
 do back pode ir sozinho (diferente da 16b). Exportar o `openapi.json` de novo.
 
-**Antes de começar a 17b:** confirmar os dias de Mercado Pago (fecha dia 2;
-falta o vencimento) e Nubank.
+**Dias confirmados pela Kamilly (26/12/2026):** Mercado Pago fecha dia 2 e vence
+dia 7; Nubank fecha dia 1 e vence dia 8.
 
 ## Fora desta rodada (decisões já registradas nas Partes 1 e 2, não tarefas)
 
@@ -1535,35 +1538,24 @@ Conferir em produção, só lendo, que a situação calculada de cada mês já p
 bate com o que a `FaturaMensal` diz, antes de parar de usá-la. Onde não bater,
 mostrar à Kamilly.
 
-## Fase 17 — Dia de fechamento do cartão (ADR-23, proposto em 22/12/2026)
+## Fase 17 — Dia de fechamento do cartão (ADR-23) — implementada
 
 **Leia antes:** ADR-23, e o trecho "O que fica fora do escopo" do ADR-0003.
 
-Hoje a fatura é "tudo que está em aberto até o fim do mês", e por isso um
-cartão usado todo mês quase nunca aparece como `paga`: as compras feitas
-depois do fechamento entram no mesmo número. A conferência de produção de
+Antes, a fatura era "tudo que está em aberto até o fim do mês", e por isso um
+cartão usado todo mês quase nunca aparecia como `paga`: as compras feitas
+depois do fechamento entravam no mesmo número. A conferência de produção de
 22/12 mostrou os seis meses já pagos como `parcial`.
 
-- **Migração:** `contas.dia_fechamento_fatura`, nullable, `CHECK` de 1 a 31.
-  Backup antes. Nenhum dado é preenchido.
-- **`services/fatura.py`:** funções puras `data_de_fechamento`,
-  `data_de_vencimento` e `fatura_da_compra`.
-- **`routers/faturas.py`:** `valor_em_aberto` = dívida do cartão no fim do mês
-  menos `a_faturar` (compras e estornos depois do fechamento, somados por data
-  em qualquer ano). `FaturaOut` ganha `dia_fechamento`, `data_fechamento`,
-  `data_vencimento`, `fechada` e `a_faturar`.
-- **`schemas.py` / `routers/contas.py`:** o campo novo em `ContaIn`, `ContaOut`
-  e na edição, só para cartão.
-- **`routers/alertas.py`:** só avisa fatura fechada, ou de cartão sem
-  fechamento.
-- **Conferência de produção, só de leitura**, no molde de
-  `scripts/conferir_situacao_fatura.py`. Nada é alterado.
+Foi feita em duas partes, detalhadas na seção "Fase 17" mais acima:
 
-Mudança **aditiva** no contrato: o front no ar continua funcionando, e o deploy
-do back pode ir sozinho (diferente da 16b). Exportar o `openapi.json` de novo.
+- **17a (22/12/2026):** os dias de fechamento e de vencimento passam a ter
+  histórico por fatura. Nenhum cálculo mudou.
+- **17b (26/12/2026):** o fechamento passa a valer no valor em aberto, e o
+  alerta só avisa fatura fechada.
 
-**Antes de começar:** confirmar com a Kamilly o dia de fechamento e o de
-vencimento reais do Mercado Pago e do Nubank, para a conferência de produção.
+O ADR-23 registra o que cada parte decidiu diferente do plano. Mudança
+**aditiva** no contrato: o front no ar continua funcionando.
 
 ## Fora desta rodada (registrado, não tarefa)
 
