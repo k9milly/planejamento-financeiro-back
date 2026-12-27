@@ -24,7 +24,7 @@ funcionando.
 from __future__ import annotations
 
 import calendar
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
@@ -56,6 +56,10 @@ def _ultimo_dia(ano: int, mes: int) -> int:
 
 def _mes_anterior(ano: int, mes: int) -> tuple[int, int]:
     return (ano - 1, 12) if mes == 1 else (ano, mes - 1)
+
+
+def _mes_seguinte(ano: int, mes: int) -> tuple[int, int]:
+    return (ano + 1, 1) if mes == 12 else (ano, mes + 1)
 
 
 def dias_da_fatura(
@@ -110,6 +114,45 @@ def data_de_fechamento(
     else:
         ano_f, mes_f = _mes_anterior(ano, mes)
     return date(ano_f, mes_f, min(dia_fechamento, _ultimo_dia(ano_f, mes_f)))
+
+
+def fatura_da_compra(
+    data: date, dias_de: Callable[[int, int], DiasDaFatura]
+) -> tuple[int, int]:
+    """A fatura (ano, mês do vencimento) a que uma compra ou estorno pertence.
+
+    É a **definição** da regra do ADR-23: a compra entra na fatura que fecha no
+    primeiro fechamento em `data` **ou depois**, e o dia do fechamento ainda
+    pertence à fatura que fecha nele **(confirmado pela Kamilly)**.
+
+    `dias_de(ano, mes)` devolve os dias que valem para a fatura daquele mês,
+    porque eles podem mudar com o tempo. Todo mês consultado precisa ter dia de
+    fechamento e de vencimento, senão `ValueError`: sem fechamento não existe
+    "a fatura da compra", e quem chama já tratou esse caso antes.
+
+    O valor em aberto **não usa esta função**: ele usa só a data de fechamento
+    da fatura consultada (ver `routers/faturas.py`), que é equivalente e não
+    precisa descobrir a fatura de cada compra. Os testes conferem que as duas
+    concordam, e esta função é o que dá a elas uma definição comum.
+
+    Procura a partir do mês da própria compra: o fechamento de um mês cai nele
+    ou no anterior, então o de qualquer mês **antes** do da compra já passou, e
+    no máximo dois meses à frente basta.
+    """
+    ano, mes = data.year, data.month
+    for _ in range(3):
+        dias = dias_de(ano, mes)
+        if dias.dia_fechamento is None or dias.dia_vencimento is None:
+            raise ValueError(
+                f"A fatura de {mes:02d}/{ano} não tem dia de fechamento e de "
+                "vencimento."
+            )
+        if data <= data_de_fechamento(
+            ano, mes, dias.dia_fechamento, dias.dia_vencimento
+        ):
+            return ano, mes
+        ano, mes = _mes_seguinte(ano, mes)
+    raise AssertionError("nenhuma das três faturas seguintes fecha depois da compra")
 
 
 def erro_no_historico(base: DiasDaFatura, mudancas: Iterable[_Mudanca]) -> str | None:

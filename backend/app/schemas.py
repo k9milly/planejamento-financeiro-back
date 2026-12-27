@@ -667,9 +667,26 @@ class FaturaOut(BaseModel):
     # rota própria. Substitui `lancamento_id`, que não cabe mais: um mês pode ter
     # vários pagamentos.
     pagamentos: list[LancamentoOut]
-    # Espelha `Conta.dia_vencimento_fatura`. Vem junto para o calendário de
-    # vencimentos não precisar cruzar esta resposta com a lista de contas.
+    # O vencimento que vale **para esta fatura** (ADR-23: o banco pode mudar o
+    # dia ao longo do tempo). Vem junto para o calendário de vencimentos não
+    # precisar cruzar esta resposta com a lista de contas.
     dia_vencimento: int
+
+    # --- O ciclo da fatura (ADR-23) -------------------------------------- #
+    # Sem dia de fechamento cadastrado, a fatura se comporta como antes: estes
+    # três vêm `null` e `a_faturar` vem zero.
+    dia_fechamento: int | None
+    # A data **real** do vencimento desta fatura, com o dia ajustado ao mês
+    # (vencimento 31 em fevereiro cai no dia 28 ou 29).
+    data_vencimento: date
+    # Quando esta fatura fecha. A compra feita **neste dia** ainda entra nela.
+    data_fechamento: date | None
+    # `true` depois do dia do fechamento. Enquanto `false`, a fatura está
+    # aberta: o valor ainda pode crescer, e a tela não deve cobrá-la.
+    fechada: bool | None
+    # Compras (menos estornos) já feitas que pertencem às faturas seguintes. Não
+    # entra em `valor_em_aberto`, e é o que antes aparecia como "falta pagar".
+    a_faturar: Decimal
 
 
 # --------------------------------------------------------------------------- #

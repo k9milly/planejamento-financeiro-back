@@ -454,7 +454,7 @@ class TestSimultaneos:
     def _pagar_ao_mesmo_tempo(self, cliente, cartao, monkeypatch, vezes=2, **corpo):
         from app.routers import faturas
 
-        original = faturas._valor_em_aberto
+        original = faturas._divida_do_cartao
 
         def lento(*args, **kwargs):
             valor = original(*args, **kwargs)
@@ -464,7 +464,7 @@ class TestSimultaneos:
             time.sleep(0.4)
             return valor
 
-        monkeypatch.setattr(faturas, "_valor_em_aberto", lento)
+        monkeypatch.setattr(faturas, "_divida_do_cartao", lento)
 
         largada = threading.Barrier(vezes)
 

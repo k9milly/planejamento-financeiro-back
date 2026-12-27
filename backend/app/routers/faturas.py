@@ -29,7 +29,12 @@ from app.models import (
 from app.routers.anos import aberturas_do_ano
 from app.schemas import FaturaOut, FaturaPagar, LancamentoOut
 from app.services.calculos import calcular_ano
-from app.services.fatura import pagamentos_do_mes, situacao_da_fatura, travar_cartao
+from app.services.fatura import (
+    ciclo_da_fatura,
+    pagamentos_do_mes,
+    situacao_da_fatura,
+    travar_cartao,
+)
 
 router = APIRouter(
     prefix="/anos/{ano}/cartoes/{cartao_id}/fatura", tags=["fatura do cartão"]
@@ -61,20 +66,30 @@ def obter(
             ),
         )
 
-    em_aberto = _valor_em_aberto(cartao.id, mes, ano_ref, db)
+    ciclo = _ciclo(cartao, mes, ano_ref, db)
+    assert ciclo is not None  # o vencimento já foi conferido acima
+    em_aberto = ciclo.em_aberto
     pagamentos = pagamentos_do_mes(db, cartao.id, ano_ref.id, mes)
     return FaturaOut(
         cartao_id=cartao.id,
         ano=ano_ref.ano,
         mes=mes,
         valor_em_aberto=em_aberto,
+        # Parte da dívida **toda**, e não do `em_aberto`: o fechamento reparte
+        # a dívida entre esta fatura e as seguintes, mas não muda o quanto o
+        # cartão ainda vai cobrar no total.
         total_comprometido=_total_comprometido(
-            cartao.id, mes, ano_ref, db, em_aberto
+            cartao.id, mes, ano_ref, db, ciclo.divida_total
         ),
         total_pago_no_mes=sum((p.valor for p in pagamentos), Decimal("0.00")),
         situacao=situacao_da_fatura(em_aberto, pagamentos),
         pagamentos=[LancamentoOut.model_validate(p) for p in pagamentos],
-        dia_vencimento=dias.dia_vencimento,
+        dia_vencimento=ciclo.dia_vencimento,
+        dia_fechamento=ciclo.dia_fechamento,
+        data_vencimento=ciclo.data_vencimento,
+        data_fechamento=ciclo.data_fechamento,
+        fechada=ciclo.fechada,
+        a_faturar=ciclo.a_faturar,
     )
 
 
@@ -125,7 +140,13 @@ def pagar(
     )
 
     travar_cartao(db, cartao.id)
-    em_aberto = _valor_em_aberto(cartao.id, mes, ano_ref, db)
+    ciclo = _ciclo(cartao, mes, ano_ref, db)
+    # Sem dia de vencimento (dado mexido no banco), cai na dívida inteira, como
+    # era antes do fechamento.
+    if ciclo is not None:
+        em_aberto = ciclo.em_aberto
+    else:
+        em_aberto = _divida_do_cartao(cartao, mes, ano_ref, db)[0]
 
     if em_aberto <= 0:
         raise HTTPException(
@@ -266,8 +287,15 @@ def _conta_de_origem(dados: FaturaPagar, cartao: Conta, db: Session) -> Conta:
     return conta
 
 
-def _valor_em_aberto(cartao_id: int, mes: int, ano_ref: Ano, db: Session) -> Decimal:
-    """Quanto devo no cartão naquele mês: sempre recalculado, nunca guardado."""
+def _divida_do_cartao(
+    cartao: Conta, mes: int, ano_ref: Ano, db: Session
+) -> tuple[Decimal, Decimal]:
+    """A dívida do cartão no fim do mês e o saldo dele na abertura do ano.
+
+    Sempre recalculada dos lançamentos, nunca guardada. É a dívida **toda**: o
+    que é desta fatura e o que é das seguintes ainda estão juntos aqui, e quem
+    os separa é `ciclo_da_fatura`.
+    """
     lancamentos = (
         db.query(Lancamento)
         .options(joinedload(Lancamento.categoria))
@@ -275,16 +303,29 @@ def _valor_em_aberto(cartao_id: int, mes: int, ano_ref: Ano, db: Session) -> Dec
         .all()
     )
     tipos_conta = {c.id: c.tipo for c in db.query(Conta)}
-    meses = calcular_ano(lancamentos, aberturas_do_ano(ano_ref, db), tipos_conta)
-    carteira = meses[mes - 1].por_cartao.get(cartao_id)
+    aberturas = aberturas_do_ano(ano_ref, db)
+    meses = calcular_ano(lancamentos, aberturas, tipos_conta)
+    carteira = meses[mes - 1].por_cartao.get(cartao.id)
     saldo = carteira.saldo if carteira else Decimal("0.00")
-    return -saldo
+    abertura = aberturas.get(cartao.id)
+    return -saldo, (abertura.saldo if abertura else Decimal("0.00"))
+
+
+def _ciclo(cartao: Conta, mes: int, ano_ref: Ano, db: Session):
+    """O ciclo da fatura (valor em aberto, "a faturar", datas), ou `None`."""
+    divida, saldo_de_abertura = _divida_do_cartao(cartao, mes, ano_ref, db)
+    return ciclo_da_fatura(db, cartao, ano_ref, mes, divida, saldo_de_abertura)
 
 
 def _total_comprometido(
     cartao_id: int, mes: int, ano_ref: Ano, db: Session, em_aberto: Decimal
 ) -> Decimal:
-    """A fatura do mês mais tudo que ainda vai ser cobrado neste cartão.
+    """A dívida do cartão no mês mais tudo que ainda vai ser cobrado nele.
+
+    `em_aberto` aqui é a **dívida total** do cartão no fim do mês (ver
+    `CicloDaFatura.divida_total`), e não o valor em aberto da fatura: com o dia
+    de fechamento (ADR-23) os dois deixam de ser o mesmo número, e este total
+    não pode mudar só porque a dívida foi repartida em faturas.
 
     ## Por que não sai do resumo anual
 
